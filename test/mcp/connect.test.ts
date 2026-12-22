@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { personalSlug } from "../../src/domain/personal.js";
+import { API_SOURCE, ENGINE_SOURCE } from "../../src/mcp/source.js";
 import { MCP_CONFIG, startMcpServer, type McpTestServer } from "../support/mcp.js";
 import { USERS } from "../support/server.js";
 
@@ -65,6 +66,14 @@ describe("channel page", () => {
     assert.equal(r.status, 200);
     assert.ok(r.html.includes(`${MCP_CONFIG.publicUrl}/mcp`));
     assert.match(r.headers.get("content-type")!, /^text\/html; charset=utf-8/);
+  });
+
+  it("links the engine's and the API's source on every page, errors included", async () => {
+    for (const path of ["/connect", "/connect/callback", "/connect/unknown"]) {
+      const { html } = await new Browser(s).request(path);
+      assert.ok(html.includes(`<a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0)`), path);
+      assert.ok(html.includes(`<a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)`), path);
+    }
   });
 
   it("protects every page: not framed, not cached, nothing from other hosts, and an Origin on its form post", async () => {

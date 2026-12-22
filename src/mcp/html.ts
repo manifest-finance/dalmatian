@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import type { ApiResponse } from "../app.js";
 import type { ChannelType } from "../domain/types.js";
 import { LINK_MINUTES } from "../store/types.js";
+import { API_SOURCE, ENGINE_SOURCE } from "./source.js";
 
 const ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ESCAPES[c]);
@@ -38,6 +39,7 @@ button{border-color:#0467D6;background:#0467D6;color:#fff;cursor:pointer}
 .error{color:#C93500}
 ol{padding-left:22px;display:flex;flex-direction:column;gap:12px;color:#000}
 .note{border-top:1px solid #C7C7C7;padding-top:20px}
+footer{max-width:560px;margin:0 auto;padding:0 16px 40px;color:#6B6B6B}
 `;
 const SCRIPT = `
 const button = document.getElementById("copy"), field = document.getElementById("address");
@@ -50,6 +52,8 @@ button.addEventListener("click", async () => {
 // The Dalmatian mark, as usedalmatian.com/favicon.svg and the
 // Stripe product image (docs/assets/dalmatian-icon-512.png). Inline, so the page still loads nothing.
 const LOGO = `<svg aria-hidden="true" width="28" height="28" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#17160F"/><circle cx="16" cy="16" r="11.5" fill="#F2F0EB"/><ellipse cx="12" cy="12.2" rx="3.7" ry="3" transform="rotate(-20 12 12.2)" fill="#17160F"/><ellipse cx="21" cy="19.6" rx="3.2" ry="3.9" transform="rotate(15 21 19.6)" fill="#17160F"/><ellipse cx="11.6" cy="21.2" rx="2.1" ry="1.6" transform="rotate(-10 11.6 21.2)" fill="#17160F"/><circle cx="19.2" cy="10.4" r="2.3" fill="#E9A23B"/></svg>`;
+
+const FOOTER = `<footer>Source code: <a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0), <a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)</footer>`;
 
 const hash = (s: string) => `'sha256-${createHash("sha256").update(s).digest("base64")}'`;
 let css: { text: string; hash: string } | undefined;
@@ -74,7 +78,7 @@ function page(status: number, title: string, body: string, script = ""): ApiResp
   return {
     status,
     headers,
-    body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)} | Dalmatian</title><style>${css!.text}</style></head><body><header>${LOGO}<span>Dalmatian</span></header><main><h1>${esc(title)}</h1>${body}</main>${script && `<script>${script}</script>`}</body></html>`,
+    body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)} | Dalmatian</title><style>${css!.text}</style></head><body><header>${LOGO}<span>Dalmatian</span></header><main><h1>${esc(title)}</h1>${body}</main>${FOOTER}${script && `<script>${script}</script>`}</body></html>`,
   };
 }
 

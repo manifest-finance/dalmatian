@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import type { ApiRequest } from "../../src/app.js";
 import { BILLING_RETURN_PATH } from "../../src/billing/return-page.js";
+import { API_SOURCE, ENGINE_SOURCE } from "../../src/mcp/source.js";
 import { buildApp, loadConfig, MIN_STATIC_TOKEN_LENGTH } from "../../src/config.js";
 
 const base = {
@@ -48,6 +49,13 @@ describe("billing return page", () => {
       assert.equal(res.headers["x-content-type-options"], "nosniff");
     });
   }
+
+  it("links the engine's and the API's source in the footer", async () => {
+    const body = String((await buildApp(loadConfig(base))(request("GET"))).body);
+    const footer = /<footer>([\s\S]*?)<\/footer>/.exec(body)?.[1] ?? "";
+    assert.ok(footer.includes(`<a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0)`), footer);
+    assert.ok(footer.includes(`<a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)`), footer);
+  });
 
   it("shows Dalmatian's own mark in the header", async () => {
     const body = String((await buildApp(loadConfig(base))(request("GET"))).body);

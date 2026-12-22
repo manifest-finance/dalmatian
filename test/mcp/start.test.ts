@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { API_SOURCE, ENGINE_SOURCE } from "../../src/mcp/source.js";
 import { MCP_CONFIG, startMcpServer, type McpTestServer } from "../support/mcp.js";
 
 describe("start page", () => {
@@ -97,6 +98,18 @@ describe("start page", () => {
     const text = await res.text();
     assert.match(text, /^# Dalmatian\n/);
     assert.ok(text.includes(`${MCP_CONFIG.publicUrl}/start.md`));
+  });
+
+  it("offers the engine's and the API's source, with their licences, on both pages", async () => {
+    for (const path of ["/start.md", "/llms.txt"]) {
+      const text = await (await fetch(`${s.url}${path}`)).text();
+      const section = text.split("\n## Source code\n")[1] ?? "";
+      const lines = section.trim().split("\n");
+      assert.equal(lines.length, 2, path);
+      // Followed by a non-URL character: the API's address is a prefix of the engine's.
+      assert.match(lines[0], new RegExp(`${ENGINE_SOURCE}[ )].*AGPL-3\\.0`), path);
+      assert.match(lines[1], new RegExp(`${API_SOURCE}[ )].*PolyForm Shield 1\\.0\\.0`), path);
+    }
   });
 
   it("sends /get-started.md, the marketing page's name, to the one start page", async () => {
