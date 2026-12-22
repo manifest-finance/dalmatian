@@ -1,0 +1,7 @@
+# Bumps the commit SHAs that workflows pin actions to.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

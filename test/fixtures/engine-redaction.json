@@ -1,0 +1,125 @@
+{
+  "source": "outputs of the engine's own URL redaction: each name redacted as an error string, serialized, and redacted again as part of the status file",
+  "cases": [
+    {
+      "name": "Feed https://rpc.example/v2/key",
+      "redacted": "Feed https://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u0085tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u0085tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\ufefftail",
+      "redacted": "Feed https://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u00a0tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u00a0tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u1680tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u1680tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u2007tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u2007tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u2028tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u2028tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u2029tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u2029tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u202ftail",
+      "redacted": "Feed https://rpc.example/<redacted>\u202ftail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u205ftail",
+      "redacted": "Feed https://rpc.example/<redacted>\u205ftail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u3000tail",
+      "redacted": "Feed https://rpc.example/<redacted>\u3000tail"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u200btail",
+      "redacted": "Feed https://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u180etail",
+      "redacted": "Feed https://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example/v2/key\u000btail",
+      "redacted": "Feed https://rpc.example/<redacted>\u000btail"
+    },
+    {
+      "name": "Feed https://rpc.example\ufeff/v2/key",
+      "redacted": "Feed https://<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example\u0085/v2/key",
+      "redacted": "Feed https://rpc.example\u0085/v2/key"
+    },
+    {
+      "name": "Feed http\u017f://rpc.example/v2/key",
+      "redacted": "Feed http\u017f://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed HTTPS://RPC.Example:8545/v2/key",
+      "redacted": "Feed HTTPS://RPC.Example:8545/<redacted>"
+    },
+    {
+      "name": "Feed https://\u017f.example/v2/key",
+      "redacted": "Feed https://\u017f.example/<redacted>"
+    },
+    {
+      "name": "Feed https://\u212a.example/v2/key",
+      "redacted": "Feed https://\u212a.example/<redacted>"
+    },
+    {
+      "name": "Feed https://user:pw@rpc.example/v2/key).",
+      "redacted": "Feed https://rpc.example/<redacted>)."
+    },
+    {
+      "name": "Feed (https://rpc.example/v2/key);",
+      "redacted": "Feed (https://rpc.example/<redacted>);"
+    },
+    {
+      "name": "Feed https://[fe80::1%25en0]:8545/x",
+      "redacted": "Feed https://[fe80::1%25en0]:8545/<redacted>"
+    },
+    {
+      "name": "Feed https://rpc.example/<redacted>",
+      "redacted": "Feed https://rpc.example/<redacted>"
+    },
+    {
+      "name": "Feed https://{{host}}/x",
+      "redacted": "Feed https://<redacted>"
+    },
+    {
+      "name": "Feed wss://rpc.example/ and ws://h:1",
+      "redacted": "Feed wss://rpc.example/ and ws://h:1"
+    },
+    {
+      "name": "Feed https://rpc.example/a\"b",
+      "redacted": "Feed https://rpc.example/<redacted>\"b"
+    },
+    {
+      "name": "Feed https://rpc.example/a\\b",
+      "redacted": "Feed https://rpc.example/<redacted>\\b"
+    },
+    {
+      "name": "Feed https://rpc.example/\ud83d\ude00x y",
+      "redacted": "Feed https://rpc.example/<redacted> y"
+    },
+    {
+      "name": "No URL here",
+      "redacted": "No URL here"
+    }
+  ]
+}

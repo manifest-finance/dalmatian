@@ -1,0 +1,20 @@
+{
+  "id": "evt_1QcsExpired00001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765133600,
+  "livemode": false,
+  "type": "checkout.session.expired",
+  "data": {
+    "object": {
+      "id": "cs_test_a1",
+      "object": "checkout.session",
+      "mode": "subscription",
+      "status": "expired",
+      "payment_status": "unpaid",
+      "customer": "cus_acme",
+      "subscription": null,
+      "metadata": { "team": "acme", "attempt_id": "upg_0123456789abcdef01234567" }
+    }
+  }
+}

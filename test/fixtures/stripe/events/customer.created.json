@@ -1,0 +1,9 @@
+{
+  "id": "evt_1QcusCreated00001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765130000,
+  "livemode": false,
+  "type": "customer.created",
+  "data": { "object": { "id": "cus_acme", "object": "customer", "metadata": { "team": "acme" } } }
+}

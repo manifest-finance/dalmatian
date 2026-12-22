@@ -1,0 +1,13 @@
+{
+  "schema": "lookout.alert.v1",
+  "kind": "alert",
+  "source": "engine.ethereum-mainnet",
+  "network": "ethereum_mainnet",
+  "occurred_at": "2028-02-29T23:59:59.999Z",
+  "team_id": "acme",
+  "monitor": "Proxy upgraded",
+  "tx_hash": "0x5C504ED432CB51138BCF09AA5E8A410DD4A1E204EF84BFED1BE16DFBA1B22060",
+  "log_index": 0,
+  "severity": "CRITICAL",
+  "summary": "Upgraded(implementation=0x0000000000000000000000000000000000000002)"
+}

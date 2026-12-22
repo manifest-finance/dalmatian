@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "written_at": "2026-12-03T18:42:53Z",
+  "started_at": "2026-12-03T18:00:01Z",
+  "engine_version": "0.9.0",
+  "rules": {
+    "active": {
+      "version": "v7",
+      "activated_at": "2026-12-03T18:30:12Z"
+    },
+    "failing": null
+  },
+  "networks": {
+    "ethereum_mainnet": {
+      "state": "watching",
+      "last_block": 21345678,
+      "last_block_at": "2026-12-03T18:42:47.112Z"
+    }
+  },
+  "monitors": [
+    {
+      "name": "acme: A",
+      "networks": ["ethereum_mainnet"],
+      "state": "active",
+      "last_match_at": null
+    },
+    {
+      "name": "globex: Secret",
+      "networks": ["ethereum_mainnet"],
+      "state": "active",
+      "last_match_at": "2026-12-03T18:40:00Z"
+    }
+  ]
+}

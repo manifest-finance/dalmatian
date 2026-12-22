@@ -1,0 +1,1 @@
+{"id":"evt_fixture_1","object":"event","type":"customer.subscription.updated","data":{"object":{"id":"sub_fixture","object":"subscription","metadata":{"team":"acme","attempt_id":"upg_0123456789abcdef01234567"}}},  "note":"café — bytes as sent"}

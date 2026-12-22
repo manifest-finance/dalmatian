@@ -1,0 +1,58 @@
+{
+  "addresses": [
+    {
+      "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "contract_spec": [
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "address",
+              "name": "from",
+              "type": "address"
+            },
+            {
+              "indexed": true,
+              "internalType": "address",
+              "name": "to",
+              "type": "address"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "value",
+              "type": "uint256"
+            }
+          ],
+          "name": "Transfer",
+          "type": "event"
+        }
+      ]
+    }
+  ],
+  "match_conditions": {
+    "events": [
+      {
+        "expression": "value >= 1000000000000",
+        "signature": "Transfer(address,address,uint256)"
+      }
+    ],
+    "functions": [],
+    "transactions": [
+      {
+        "expression": null,
+        "status": "Success"
+      }
+    ]
+  },
+  "name": "acme: USDC large transfer",
+  "networks": [
+    "ethereum_mainnet"
+  ],
+  "paused": false,
+  "trigger_conditions": [],
+  "triggers": [
+    "acme_usdc_large_transfer_notify"
+  ]
+}

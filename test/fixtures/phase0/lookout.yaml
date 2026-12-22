@@ -1,0 +1,17 @@
+# Phase 0 spike input: one Dalmatian monitor, in the shape `dalmatian pull` writes
+# (api/openapi.yaml Monitor schema, skills/dalmatian-monitor/SKILL.md "Monitor shape").
+# USDC is a proxy (FiatTokenProxy); the event fragment is the implementation's
+# Transfer event with its ABI parameter names, which the expression refers to.
+team: acme
+revision: 3
+monitors:
+  - name: USDC large transfer
+    network: ethereum_mainnet
+    address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+    events:
+      - event Transfer(address indexed from, address indexed to, uint256 value)
+    # 1,000,000 USDC at 6 decimals
+    expression: value >= 1000000000000
+    severity: HIGH
+    channels: [ops-webhook]
+    enabled: true

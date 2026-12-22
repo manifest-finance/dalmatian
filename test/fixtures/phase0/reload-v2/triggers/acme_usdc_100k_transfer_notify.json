@@ -1,0 +1,17 @@
+{
+  "acme_usdc_100k_transfer_notify": {
+    "config": {
+      "arguments": [
+        "team_01JDSPIKEACME0000000000000",
+        "acme",
+        "USDC transfer over 100k",
+        "HIGH"
+      ],
+      "language": "Python",
+      "script_path": "./rules/v2/triggers/scripts/lookout_notify.py",
+      "timeout_ms": 15000
+    },
+    "name": "acme: USDC transfer over 100k Notify",
+    "trigger_type": "script"
+  }
+}

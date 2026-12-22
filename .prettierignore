@@ -1,0 +1,15 @@
+node_modules/
+dist/
+package-lock.json
+api/openapi.yaml
+src/contract/spec.generated.ts
+src/alerts/generated/
+# Ported from lookout-skills mock/*.test.ts; kept in the mock's layout so the two stay diffable.
+test/contract/*.test.ts
+# The golden tests compare these byte for byte.
+test/fixtures/
+# Copied byte for byte from dalmatian-skills (README, "MCP server").
+src/mcp/patterns.md
+# OpenTofu working dirs and collected Lambda bundles (infra/.gitignore).
+**/.terraform/
+infra/.build/

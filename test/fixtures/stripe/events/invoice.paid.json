@@ -1,0 +1,25 @@
+{
+  "id": "evt_1QinvPaid0000001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765130001,
+  "livemode": false,
+  "type": "invoice.paid",
+  "data": {
+    "object": {
+      "id": "in_a1",
+      "object": "invoice",
+      "status": "paid",
+      "customer": "cus_acme",
+      "amount_paid": 4900,
+      "parent": {
+        "type": "subscription_details",
+        "quote_details": null,
+        "subscription_details": {
+          "subscription": "sub_a1",
+          "metadata": { "team": "acme", "attempt_id": "upg_0123456789abcdef01234567" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "evt_1QrefFailed000001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765200000,
+  "livemode": false,
+  "type": "refund.failed",
+  "data": {
+    "object": {
+      "id": "re_dup_0",
+      "object": "refund",
+      "amount": 4900,
+      "currency": "usd",
+      "status": "failed",
+      "failure_reason": "expired_or_canceled_card",
+      "payment_intent": "pi_dup",
+      "metadata": { "cleanup": "sub_dup" }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "evt_1QsubDeleted00001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1767810000,
+  "livemode": false,
+  "type": "customer.subscription.deleted",
+  "data": {
+    "object": {
+      "id": "sub_a1",
+      "object": "subscription",
+      "status": "canceled",
+      "customer": "cus_acme",
+      "metadata": { "team": "acme", "attempt_id": "upg_0123456789abcdef01234567" }
+    }
+  }
+}

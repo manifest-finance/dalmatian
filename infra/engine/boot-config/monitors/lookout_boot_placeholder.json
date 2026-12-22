@@ -1,0 +1,13 @@
+{
+  "name": "lookout boot placeholder",
+  "networks": ["ethereum_mainnet"],
+  "paused": false,
+  "addresses": [],
+  "match_conditions": {
+    "functions": [],
+    "events": [],
+    "transactions": []
+  },
+  "trigger_conditions": [],
+  "triggers": []
+}

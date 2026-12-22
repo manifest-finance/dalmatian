@@ -1,0 +1,13 @@
+{
+  "schema": "lookout.alert.v1",
+  "kind": "alert",
+  "source": "engine.ethereum-mainnet",
+  "network": "ethereum_mainnet",
+  "occurred_at": "2026-12-01T12:00:00Z",
+  "team_id": "acme",
+  "monitor": "m",
+  "tx_hash": "0x1234",
+  "log_index": 1,
+  "severity": "HIGH",
+  "summary": "s"
+}

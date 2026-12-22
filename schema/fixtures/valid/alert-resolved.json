@@ -1,0 +1,14 @@
+{
+  "schema": "lookout.alert.v1",
+  "kind": "alert",
+  "source": "engine.ethereum-mainnet",
+  "network": "ethereum_mainnet",
+  "occurred_at": "2026-12-01T12:30:00Z",
+  "team_id": "acme",
+  "monitor": "usdc-depeg",
+  "tx_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "log_index": 3,
+  "severity": "INFO",
+  "summary": "Price back inside the band",
+  "resolved": true
+}

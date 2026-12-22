@@ -1,0 +1,227 @@
+# Self-hosting
+
+How to run the service in your own AWS account. This is not a supported product, and the steps have only been
+used in the maintainers' own setup, so read each plan before you apply it. The [licence](../LICENSE) applies: you
+may not use the software to provide a product that competes with it.
+
+`<env>` below is `staging` or `prod`. Resources keep the project's earlier name, Lookout: `lookout-<env>-*`.
+
+## What you need
+
+- An AWS account that holds nothing else, and administrator access to it. The deploy roles assume that every role
+  under `/lookout-<env>-workload/` was created by this configuration.
+- [OpenTofu](https://opentofu.org) 1.11 or later, Node 22 and the AWS CLI.
+- A sign-in provider: [WorkOS](#sign-in), or any issuer of JWTs that supports the OAuth device flow.
+- An Ethereum mainnet RPC URL.
+- An engine image, built from the engine's own repository: https://github.com/manifest-finance/dalmatian-engine. [`infra/engine/`](../infra/engine/README.md)
+  says what it must do and which configuration goes into the image.
+- Stripe, only if you want to charge.
+
+## Steps
+
+1. **State.** Create a KMS key with rotation on, and an S3 bucket encrypted with it: versioned, all public access
+   blocked, and a bucket policy that denies requests without TLS. The state holds no plain secrets except the
+   Stripe webhook secret, if you use Stripe, but it maps the whole account, so keep it private.
+
+   ```sh
+   REGION=<region>
+   export AWS_REGION="$REGION"
+   ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+   BUCKET="lookout-tfstate-$ACCOUNT-$REGION"
+
+   KEY_ARN=$(aws kms create-key --description "Lookout OpenTofu state" --query KeyMetadata.Arn --output text)
+   aws kms enable-key-rotation --key-id "$KEY_ARN"
+   aws kms create-alias --alias-name alias/lookout-tfstate --target-key-id "$KEY_ARN"
+
+   # In us-east-1, leave out --create-bucket-configuration.
+   aws s3api create-bucket --bucket "$BUCKET" --create-bucket-configuration "LocationConstraint=$REGION"
+   aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+     BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+   aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+   aws s3api put-bucket-encryption --bucket "$BUCKET" --server-side-encryption-configuration \
+     '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"'"$KEY_ARN"'"},"BucketKeyEnabled":true}]}'
+   aws s3api put-bucket-policy --bucket "$BUCKET" --policy \
+     '{"Version":"2012-10-17","Statement":[{"Sid":"DenyInsecureTransport","Effect":"Deny","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::'"$BUCKET"'","arn:aws:s3:::'"$BUCKET"'/*"],"Condition":{"Bool":{"aws:SecureTransport":"false"}}}]}'
+   ```
+
+   Later steps use `ACCOUNT`, `REGION`, `BUCKET` and `KEY_ARN`, so run them in the same shell.
+
+2. **GitHub identity provider.** `infra/account` looks up an IAM OIDC provider for
+   `https://token.actions.githubusercontent.com` with the audience `sts.amazonaws.com`, so create it even if you
+   deploy by hand. An account can hold only one for this address, so skip this if it already has it.
+
+   ```sh
+   aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com \
+     --client-id-list sts.amazonaws.com
+   ```
+
+3. **GitHub environments.** In your repository, create an environment named `<env>` whose deployment branch policy
+   allows only `main`, before the next step creates a role that trusts it. GitHub creates a missing environment
+   without protection when a job names it, so a role that trusts one that does not exist trusts every branch.
+4. **Settings.** Fill in `infra/account/terraform.tfvars` and `infra/environments/<env>/terraform.tfvars`. Set
+   `github_repository` and `github_subject_prefix`: the prefix is what
+   `gh api repos/<owner>/<name>/actions/oidc/customization/sub` reports. The defaults name a repository that is not
+   yours, and roles with a wrong prefix cannot be assumed.
+
+   `environments` in `infra/account/terraform.tfvars` lists only `staging`. To run `prod`, first do step 3 for it, then
+   add `prod = { pull_request_plans = false }` there. Remove `staging` only if you never applied it: taking an
+   environment out destroys its roles, keys and parameters.
+
+5. **The account root**, as an administrator. It creates the deploy role, the permissions boundary, the KMS keys
+   and the parameters:
+
+   ```sh
+   cd infra/account
+   tofu init -backend-config="bucket=$BUCKET" -backend-config="key=lookout-api/account.tfstate" \
+     -backend-config="region=$REGION" -backend-config="kms_key_id=$KEY_ARN"
+   tofu plan -out=account.tfplan -var="aws_account_id=$ACCOUNT" -var="aws_region=$REGION" \
+     -var="tfstate_bucket=$BUCKET" -var="tfstate_kms_key_arn=$KEY_ARN"
+   tofu apply account.tfplan
+   ```
+
+   Delete the saved plan afterwards. With Stripe on, it holds the webhook secret.
+
+6. **The stack**, from the repository root:
+
+   ```sh
+   npm ci && npm run build && bash infra/scripts/bundles.sh
+   cd infra
+   tofu init -backend-config="bucket=$BUCKET" -backend-config="key=lookout-api/<env>.tfstate" \
+     -backend-config="region=$REGION" -backend-config="kms_key_id=$KEY_ARN"
+   tofu plan -out=tfplan -var-file=environments/<env>/terraform.tfvars \
+     -var="aws_account_id=$ACCOUNT" -var="aws_region=$REGION"
+   tofu apply tfplan
+   ```
+
+7. **Let the engine post alerts.** Put the output `control_api_id` in `alert_api_ids` in
+   `infra/account/terraform.tfvars` and repeat step 5.
+8. **Engine RPC URL.** See [parameters](#parameters).
+9. **Engine.** Build an image from https://github.com/manifest-finance/dalmatian-engine with `infra/engine/boot-config/` as `/app/config`. Push it to the ECR repository in the output `engine_ecr_repository_url`, set
+   `engine_image_ref` to its tag or digest and repeat step 6.
+10. **Function index.** Run `npm run index-functions -- --table lookout-<env>-teams --region $REGION` once. On a new
+    table it only writes a marker; until then plan and apply refuse monitors that watch functions.
+
+To deploy from GitHub Actions instead, write a workflow that assumes the output `deploy_role_arns` from the `<env>`
+environment and runs step 6. This repository has no such workflow, so that it stays safe for outside pull requests.
+Keep yours out of any workflow that runs for pull requests from forks.
+
+## Parameters
+
+`infra/account` creates each of these as an SSM SecureString under `alias/lookout-<env>-parameters`, and does not
+manage the value of the ones you set by hand. The key policy refuses the deploy role.
+
+| Parameter                                  | Value                                                           |
+| ------------------------------------------ | --------------------------------------------------------------- |
+| `/lookout-<env>/api/secret-key`            | The API's data key. Generated; leave it alone                   |
+| `/lookout-<env>/engine/rpc-url`            | The Ethereum RPC URL. Set by hand; read when the engine starts  |
+| `/lookout-<env>/ops/discord-webhook`       | Optional. A Discord webhook for alarms, set by hand             |
+| `/lookout-<env>/api/stripe-api-key`        | With Stripe: the API's restricted key, set by hand              |
+| `/lookout-<env>/api/stripe-webhook-secret` | With Stripe: the endpoint's signing secret, written by OpenTofu |
+
+Set one without leaving the value in your shell history, and always name the key, or SSM may re-encrypt the value
+under the account's default key, which the service cannot read:
+
+```sh
+read -rs VALUE
+aws ssm put-parameter --overwrite --type SecureString --key-id alias/lookout-<env>-parameters \
+  --name /lookout-<env>/engine/rpc-url --value "$VALUE" > /dev/null
+unset VALUE
+```
+
+After you write the ops webhook, set `ops_discord_enabled = true` and apply the stack.
+
+## Sign-in
+
+With WorkOS, set `auth.workos_client_id`; everything else is derived from it. With another issuer, set the other
+fields of `auth` in `infra/variables.tf`. Changing the client id later gives every person a new user id, so they
+lose access to their teams until a member adds them again.
+
+For the MCP endpoint, set `mcp_authkit_domain` and, in WorkOS:
+
+1. Under **Connect > Configuration**, turn on Client ID Metadata Document and Dynamic Client Registration.
+2. Add the resource indicator `<public API URL>/mcp`. Without it every MCP sign-in ends in a 401.
+3. Add the redirect URI `<public API URL>/connect/callback`.
+
+Repeat 2 and 3 when the public API URL changes.
+
+Sign-up without an account (`max_unclaimed_teams` above 0) lets an agent open a team that a person claims within 14
+days. Claiming needs WorkOS sign-up open to any email address.
+
+`npm run check:workos` checks a sign-in environment end to end; the README describes it.
+
+## Stripe
+
+Leave `billing_return_url` unset to run without billing. `infra/account` manages Stripe for `staging` only: it
+refuses `prod` in `stripe_environments`, because the two would share one catalogue.
+
+Create two **restricted** keys in the Stripe Dashboard, never the account's secret key:
+
+| Key      | Permissions                                                                                          |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| OpenTofu | Write: Products, Prices, Webhook Endpoints, Customer portal, Files                                   |
+| API      | Write: Checkout Sessions, Customers, Customer portal, Subscriptions, Refunds. Read: Prices, Invoices |
+
+Then:
+
+1. Set your plans in `stripe_plans` and add the environment to `stripe_environments` in
+   `infra/account/terraform.tfvars`. The product image is `docs/assets/dalmatian-icon-512.png`; replace it with
+   your own.
+2. Apply the account root with the OpenTofu key in the ephemeral variable `stripe_api_keys`, for example
+   `TF_VAR_stripe_api_keys='{"<env>":"rk_test_..."}'`. Every later apply of that root needs it too.
+3. Write the API key to `/lookout-<env>/api/stripe-api-key`.
+4. In the Stripe Dashboard, set subscriptions to cancel after the last failed payment retry.
+5. Set `stripe_mode` and `billing_return_url` for the environment and apply the stack. This turns checkout on.
+
+`checkout_paused = true` stops new checkouts and leaves the billing portal and webhook working. Removing
+`billing_return_url` also breaks the portal, so prefer the first.
+
+### Stripe mode
+
+`stripe_modes` in `infra/account/terraform.tfvars` and `stripe_mode` in the environment's settings must agree. Keys
+and webhook events of the other mode are refused. Test and live share no objects, and `infra/account` records the
+mode its objects were created in and refuses a plan that flips it in place.
+
+#### Switching an environment to live mode
+
+1. Remove `billing_return_url` and apply the stack. Wait 90 minutes for open checkouts to expire, cancel every
+   subscription in the old mode, and check that the webhook deliveries succeeded.
+2. Remove the environment from `stripe_environments` and apply the account root with the **old** mode's key. Check
+   that `tofu state list` shows no Stripe object for it except `module.stripe_mode`. If Stripe refuses to
+   deactivate its default portal configuration, take that one object out of state.
+3. Set the new mode in `stripe_modes`, list the environment in `stripe_mode_transitions`, and apply with
+   `-replace='module.stripe_mode.terraform_data.recorded["<env>"]'`. The plan must replace that record and nothing
+   else.
+4. Delete each team's billing item (`pk` = `BILLING#<team>`, `sk` = `STRIPE`) from the teams table. It holds a
+   customer id that does not exist in the new mode.
+5. Set `stripe_mode` for the environment and apply the stack. This replaces every running function, so none keeps an
+   old key.
+6. Put the environment back in `stripe_environments`, empty `stripe_mode_transitions`, apply with the **new** mode's
+   key and write the new API key.
+7. Check that a test event is answered `200`, then set `billing_return_url` again.
+
+### Rotating the webhook secret
+
+Stripe shows the secret only when an endpoint is created, so rotating it replaces the endpoint. Apply the account
+root with `-replace='stripe_webhook_endpoint.api["<env>"]'`. Expect three replacements: the endpoint, a 35-second
+sleep and the parameter. Stop if the parameter would be updated in place, because that can move it to the wrong key.
+
+Events sent during the rotation can be lost, and running functions keep the old secret until they restart. Rotate
+when no checkout is in progress, restart the API functions, and process any events the new endpoint did not receive.
+
+### Duplicate cleanup
+
+When a second paid subscription reaches a team that already has one, the service cancels it and refunds its first
+payment. The webhook does this, and an hourly sweeper retries what is left open. Three alarms watch it:
+
+- **`lookout-<env>-billing-cleanup-overdue`**: a cleanup has been open for more than 24 hours. Find the log lines
+  with `msg` `billing cleanup open past 24 hours` in `/aws/lambda/lookout-<env>-billing-sweeper`. They name the
+  subscription, what is done and the last error. A repeated `500` or network error usually clears by itself. A `4xx`
+  does not: finish the refund yourself.
+- **`lookout-<env>-billing-cleanup-needs-operator`**: three refunds failed, so the service has stopped trying. Refund
+  the customer another way.
+- **`lookout-<env>-billing-sweeper-errors`**: a run failed. The log line names the subscription and the cause, often
+  a missing key permission.
+
+A refund you make by hand must carry the metadata `cleanup` = the subscription's id, or the sweeper does not count
+it and refunds again. The exception is `needs-operator`: create no refund with that metadata there. Never edit a
+cleanup row in DynamoDB.

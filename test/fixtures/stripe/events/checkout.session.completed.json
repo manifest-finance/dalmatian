@@ -1,0 +1,25 @@
+{
+  "id": "evt_1QcsCompleted0001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765130000,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": { "id": null, "idempotency_key": null },
+  "type": "checkout.session.completed",
+  "data": {
+    "object": {
+      "id": "cs_test_a1",
+      "object": "checkout.session",
+      "mode": "subscription",
+      "status": "complete",
+      "payment_status": "paid",
+      "customer": "cus_acme",
+      "subscription": "sub_a1",
+      "invoice": "in_a1",
+      "client_reference_id": "acme",
+      "customer_details": { "email": "payer@example.com" },
+      "metadata": { "team": "acme", "attempt_id": "upg_0123456789abcdef01234567" }
+    }
+  }
+}

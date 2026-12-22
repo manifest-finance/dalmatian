@@ -1,0 +1,19 @@
+{
+  "id": "evt_1QrefUpdated00001",
+  "object": "event",
+  "api_version": "2025-03-31.basil",
+  "created": 1765200000,
+  "livemode": false,
+  "type": "refund.updated",
+  "data": {
+    "object": {
+      "id": "re_support_1",
+      "object": "refund",
+      "amount": 1000,
+      "currency": "usd",
+      "status": "succeeded",
+      "payment_intent": "pi_a1",
+      "metadata": {}
+    }
+  }
+}

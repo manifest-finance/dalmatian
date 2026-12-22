@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lookout.dev/schemas/lookout.alert.v1.json",
+  "$comment": "Lookout alert envelope. A closed object with kind-conditional requirements. A change that is not purely additive-and-optional is a new version.",
+  "title": "LookoutAlertEnvelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "source", "network", "occurred_at"],
+  "properties": {
+    "schema": { "const": "lookout.alert.v1" },
+    "kind": { "enum": ["alert", "heartbeat"] },
+    "source": {
+      "description": "The emitter, such as engine.ethereum-mainnet. Heartbeats are matched to dead-man entries by source and network.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9.-]{0,62}$"
+    },
+    "network": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,63}$" },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "team_id": {
+      "description": "The team slug the monitor belongs to.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "monitor": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "tx_hash": { "type": "string", "pattern": "^0x[0-9a-fA-F]{64}$" },
+    "log_index": {
+      "description": "The matched event's log index. Absent when the match has no event: a function call, or the transaction alone.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000
+    },
+    "block_number": { "type": "integer", "minimum": 0 },
+    "severity": {
+      "description": "The monitor's severity, passed through as a label. The rule compiler normalises engine vocabularies to these.",
+      "enum": ["INFO", "HIGH", "CRITICAL"]
+    },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "reason": {
+      "description": "Why the monitor exists, as the team wrote it. Absent when the monitor has none.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300
+    },
+    "fields": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "value": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        }
+      }
+    },
+    "resolved": {
+      "description": "A stateful check reporting that its condition cleared. Absent or false for an ordinary firing.",
+      "type": "boolean"
+    }
+  },
+  "if": { "properties": { "kind": { "const": "alert" } } },
+  "then": { "required": ["team_id", "monitor", "tx_hash", "severity", "summary"] },
+  "else": {
+    "not": {
+      "anyOf": [
+        { "required": ["team_id"] },
+        { "required": ["monitor"] },
+        { "required": ["tx_hash"] },
+        { "required": ["log_index"] },
+        { "required": ["severity"] },
+        { "required": ["summary"] },
+        { "required": ["reason"] },
+        { "required": ["fields"] },
+        { "required": ["resolved"] }
+      ]
+    }
+  }
+}

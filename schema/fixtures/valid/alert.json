@@ -1,0 +1,18 @@
+{
+  "schema": "lookout.alert.v1",
+  "kind": "alert",
+  "source": "engine.ethereum-mainnet",
+  "network": "ethereum_mainnet",
+  "occurred_at": "2026-12-01T12:00:00Z",
+  "team_id": "acme",
+  "monitor": "usdc-large-transfer",
+  "tx_hash": "0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060",
+  "log_index": 12,
+  "block_number": 21000000,
+  "severity": "HIGH",
+  "summary": "Transfer of 2,500,000 USDC from 0xab…01 to 0xcd…02",
+  "fields": [
+    { "name": "from", "value": "0xab00000000000000000000000000000000000001" },
+    { "name": "value", "value": "2500000000000" }
+  ]
+}

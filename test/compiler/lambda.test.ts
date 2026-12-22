@@ -1,0 +1,407 @@
+// The compiler's Lambda handler (src/compiler/lambda.ts): apply messages in, one snapshot out.
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ScanCommand } from "@aws-sdk/lib-dynamodb";
+import type { SQSEvent } from "aws-lambda";
+import { bundledNotifyScript, compile, readCurrentVersion } from "../../src/compiler/index.js";
+import {
+  compilerConfig,
+  createCompilerHandler,
+  DynamoTeamRulesSource,
+  toTeamRules,
+  type TeamRulesSource,
+} from "../../src/compiler/lambda.js";
+import { stopUnclaimed } from "../../src/compiler/unclaimed.js";
+import type { TeamRules } from "../../src/compiler/types.js";
+import { UNCLAIMED_STOPPED } from "../../src/domain/unclaimed.js";
+import type { Gauge } from "../../src/metrics.js";
+import type { Logger } from "../../src/log.js";
+import { MemoryCompileStatusStore, MemoryEngineStatusStore, MemoryRejectionStore } from "../../src/store/memory.js";
+import { monitor } from "./helpers.js";
+
+const NET = "ethereum_mainnet";
+let n = 0;
+const event = (...bodies: unknown[]): SQSEvent =>
+  ({
+    Records: bodies.map((b) => ({ messageId: `m${++n}`, body: typeof b === "string" ? b : JSON.stringify(b) })),
+  }) as SQSEvent;
+const trigger = (team: string, revision: number, network = NET) => ({
+  schema: "lookout.apply.v1",
+  team,
+  revision,
+  network,
+});
+
+function recordingLogger() {
+  const lines: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
+  const logger: Logger = {
+    info: (msg, fields) => lines.push({ level: "info", msg, fields }),
+    error: (msg, fields) => lines.push({ level: "error", msg, fields }),
+  };
+  return { logger, lines };
+}
+
+describe("compiler Lambda", () => {
+  describe("team items as compiler input", () => {
+    const item = {
+      pk: "TEAM#e2e",
+      sk: "TEAM",
+      slug: "e2e",
+      name: "E2E",
+      revision: 1,
+      monitors: JSON.stringify([monitor()]),
+    };
+
+    it("uses the slug as the team ID when the item has no id (the staging team records)", () => {
+      const t = toTeamRules(item);
+      assert.equal(t.slug, "e2e");
+      assert.equal(t.id, "e2e");
+      assert.equal(t.monitors.length, 1);
+      const { snapshot, errors } = compile([t], NET);
+      assert.deepEqual(errors, []);
+      assert.equal(snapshot.monitors[0].teamId, "e2e");
+    });
+
+    it("keeps an id the item does carry, and ignores an empty one", () => {
+      assert.equal(toTeamRules({ ...item, id: "team_01ABC" }).id, "team_01ABC");
+      assert.equal(toTeamRules({ ...item, id: "" }).id, "e2e");
+    });
+
+    it("turns unreadable monitors into that team's invalid_team error, not a failed compile", () => {
+      const { snapshot, errors } = compile([toTeamRules({ ...item, monitors: "{not json" })], NET);
+      assert.equal(snapshot.monitors.length, 0);
+      assert.deepEqual(
+        errors.map((e) => [e.team, e.code]),
+        [["e2e", "invalid_team"]],
+      );
+    });
+
+    it("scans every page of team items, consistently, sorted by slug", async () => {
+      const inputs: any[] = [];
+      const pages = [
+        { Items: [{ ...item, slug: "zeta", pk: "TEAM#zeta" }], LastEvaluatedKey: { pk: "TEAM#zeta", sk: "TEAM" } },
+        { Items: [item] },
+      ];
+      const db = {
+        send: async (cmd: unknown) => {
+          assert.ok(cmd instanceof ScanCommand);
+          inputs.push(cmd.input);
+          return pages[inputs.length - 1];
+        },
+      };
+      const teams = await new DynamoTeamRulesSource(db as never, "lookout-staging-teams").teamRules();
+      assert.deepEqual(
+        teams.map((t) => [t.slug, t.id]),
+        [
+          ["e2e", "e2e"],
+          ["zeta", "zeta"],
+        ],
+      );
+      assert.equal(inputs.length, 2);
+      assert.deepEqual(inputs[0].ExpressionAttributeValues, { ":team": "TEAM" });
+      assert.equal(inputs[0].FilterExpression, "sk = :team");
+      assert.equal(inputs[0].ConsistentRead, true);
+      assert.deepEqual(inputs[1].ExclusiveStartKey, { pk: "TEAM#zeta", sk: "TEAM" });
+    });
+  });
+
+  describe("the handler", () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = join(mkdtempSync(join(tmpdir(), "lookout-compiler-lambda-")), NET);
+    });
+    afterEach(() => rmSync(join(dir, ".."), { recursive: true, force: true }));
+
+    const source = (teams: TeamRules[]): TeamRulesSource => ({ teamRules: async () => structuredClone(teams) });
+
+    it("compiles every team and publishes the next version, with the notify script at the engine's path", async () => {
+      const { logger, lines } = recordingLogger();
+      const h = createCompilerHandler({
+        source: source([toTeamRules({ slug: "e2e", monitors: JSON.stringify([monitor({ name: "big" })]) })]),
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses: new MemoryCompileStatusStore(),
+        logger,
+      });
+      assert.deepEqual(await h(event(trigger("e2e", 1))), { batchItemFailures: [] });
+      assert.equal(readCurrentVersion(dir), "v1");
+      assert.equal(readFileSync(join(dir, "v1/triggers/scripts/lookout_notify.py"), "utf8"), bundledNotifyScript());
+      const triggers = readFileSync(join(dir, "v1/triggers/e2e_big_notify.json"), "utf8");
+      assert.ok(triggers.includes(`${dir}/v1/triggers/scripts/lookout_notify.py`), "script path as the engine sees it");
+      const published = lines.find((l) => l.msg === "snapshot published");
+      assert.equal(published?.fields?.version, "v1");
+      assert.equal(published?.fields?.monitors, 1);
+
+      await h(event(trigger("e2e", 2)));
+      assert.equal(readCurrentVersion(dir), "v2");
+    });
+
+    it("acknowledges another network's messages and malformed ones without compiling", async () => {
+      let reads = 0;
+      const { logger, lines } = recordingLogger();
+      const h = createCompilerHandler({
+        source: { teamRules: async () => (reads++, []) },
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses: new MemoryCompileStatusStore(),
+        logger,
+      });
+      assert.deepEqual(await h(event(trigger("e2e", 1, "base"), "not json", { schema: "other" })), {
+        batchItemFailures: [],
+      });
+      assert.equal(reads, 0);
+      assert.equal(readCurrentVersion(dir), null);
+      assert.equal(lines.filter((l) => l.msg === "malformed apply message dropped").length, 2);
+    });
+
+    it("fails only this network's messages when the store read fails, so SQS retries them", async () => {
+      const { logger, lines } = recordingLogger();
+      const h = createCompilerHandler({
+        source: { teamRules: async () => Promise.reject(new Error("throttled")) },
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses: new MemoryCompileStatusStore(),
+        logger,
+      });
+      const e = event(trigger("e2e", 1), trigger("e2e", 1, "base"), trigger("acme", 3));
+      const out = await h(e);
+      assert.deepEqual(
+        out.batchItemFailures.map((f) => f.itemIdentifier),
+        [e.Records[0].messageId, e.Records[2].messageId],
+      );
+      assert.equal(lines.find((l) => l.level === "error")?.fields?.error, "throttled");
+    });
+
+    it("publishes the monitors that compiled and logs the ones left out", async () => {
+      const { logger, lines } = recordingLogger();
+      const h = createCompilerHandler({
+        source: source([
+          toTeamRules({
+            slug: "e2e",
+            monitors: JSON.stringify([monitor({ name: "ok" }), monitor({ name: "bad", address: "0x1" })]),
+          }),
+        ]),
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses: new MemoryCompileStatusStore(),
+        logger,
+      });
+      assert.deepEqual(await h(event(trigger("e2e", 1))), { batchItemFailures: [] });
+      assert.equal(readCurrentVersion(dir), "v1");
+      const leftOut = lines.find((l) => l.msg === "monitors left out of the snapshot");
+      assert.deepEqual(
+        (leftOut?.fields?.errors as { monitor: string }[]).map((e) => e.monitor),
+        ["bad"],
+      );
+    });
+
+    // Two teams on one shared contract. A conflict reaches the compiler only when two applies race past the
+    // plan-time check (app.ts); the compiler then keeps the declaration the published snapshot holds.
+    const SHARED = "0x1111111111111111111111111111111111111111";
+    const sweeps = (name: string, declaration: string) =>
+      monitor({ name, address: SHARED, events: undefined, functions: [declaration] });
+    const rules = (slug: string, revision: number, monitors: ReturnType<typeof monitor>[]) =>
+      toTeamRules({ slug, revision, monitors: JSON.stringify(monitors) });
+
+    it("keeps the published declaration on a cross-team conflict and records the newcomer's error for its status", async () => {
+      const statuses = new MemoryCompileStatusStore();
+      let teams = [rules("acme", 1, [sweeps("Sweeps", "function sweep(address token, address to)")])];
+      const h = createCompilerHandler({
+        source: { teamRules: async () => structuredClone(teams) },
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses,
+        logger: recordingLogger().logger,
+      });
+      await h(event(trigger("acme", 1)));
+      assert.equal(await statuses.get("acme", NET), null);
+
+      teams = [...teams, rules("globex", 4, [sweeps("Sweeps2", "function sweep(address a, address b)")])];
+      assert.deepEqual(await h(event(trigger("globex", 4))), { batchItemFailures: [] });
+      assert.equal(readCurrentVersion(dir), "v2");
+      assert.ok(readFileSync(join(dir, "v2/monitors/acme_sweeps.json"), "utf8").includes('"token"'));
+      assert.throws(() => readFileSync(join(dir, "v2/monitors/globex_sweeps2.json")), /ENOENT/);
+      assert.equal(await statuses.get("acme", NET), null);
+      const globex = await statuses.get("globex", NET);
+      assert.deepEqual(
+        [globex?.version, globex?.revision, globex?.errors.map((e) => e.monitor)],
+        ["v2", 4, ["Sweeps2"]],
+      );
+      assert.match(globex!.errors[0].reason, /already live with different parameter names/);
+      assert.doesNotMatch(globex!.errors[0].reason, /acme|token/);
+
+      // Fixed: the team's record is removed on the next compile.
+      teams = [teams[0], rules("globex", 5, [sweeps("Sweeps2", "function sweep(address token, address to)")])];
+      await h(event(trigger("globex", 5)));
+      assert.equal(await statuses.get("globex", NET), null);
+      assert.ok(readFileSync(join(dir, "v3/monitors/globex_sweeps2.json"), "utf8").includes('"token"'));
+    });
+
+    it("keeps the published functions when an address goes over the budget, and leaves out the newcomer", async () => {
+      const statuses = new MemoryCompileStatusStore();
+      const fns = (from: number, n: number) => Array.from({ length: n }, (_, i) => `function f${from + i}(uint256 x)`);
+      let teams = [
+        rules("acme", 1, [monitor({ name: "Calls", address: SHARED, events: undefined, functions: fns(0, 60) })]),
+      ];
+      const h = createCompilerHandler({
+        source: { teamRules: async () => structuredClone(teams) },
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses,
+        logger: recordingLogger().logger,
+      });
+      await h(event(trigger("acme", 1)));
+      teams = [
+        ...teams,
+        rules("globex", 2, [monitor({ name: "More", address: SHARED, events: undefined, functions: fns(60, 5) })]),
+      ];
+      await h(event(trigger("globex", 2)));
+      assert.ok(readFileSync(join(dir, "v2/monitors/acme_calls.json"), "utf8").length > 0);
+      assert.equal(await statuses.get("acme", NET), null);
+      assert.deepEqual(
+        (await statuses.get("globex", NET))?.errors.map((e) => e.monitor),
+        ["More"],
+      );
+    });
+
+    describe("unclaimed teams", () => {
+      const CLAIM_BY = 1_000_000;
+      const withClaimBy = (claimBy?: number) =>
+        toTeamRules({
+          slug: "a-1",
+          revision: 1,
+          monitors: JSON.stringify([monitor({ name: "m" })]),
+          ...(claimBy === undefined ? {} : { claim_by: claimBy }),
+        });
+
+      it("stopUnclaimed empties a team whose window has passed and leaves the others alone", () => {
+        const late = withClaimBy(CLAIM_BY);
+        const early = { ...withClaimBy(CLAIM_BY + 1), slug: "a-2" };
+        const none = { ...withClaimBy(undefined), slug: "acme" };
+        const out = stopUnclaimed([late, early, none], CLAIM_BY);
+        assert.deepEqual(out.teams[0], { ...late, monitors: [] });
+        assert.equal(out.teams[1], early);
+        assert.equal(out.teams[2], none);
+        assert.deepEqual(out.errors, [
+          { team: "a-1", monitor: null, index: null, code: "unclaimed_expired", reason: UNCLAIMED_STOPPED },
+        ]);
+        assert.equal(late.monitors.length, 1, "the input is not changed");
+      });
+
+      it("stopUnclaimed leaves a team with no monitors untouched and reports nothing", () => {
+        const empty = { ...withClaimBy(CLAIM_BY), monitors: [] };
+        const out = stopUnclaimed([empty], CLAIM_BY + 1);
+        assert.equal(out.teams[0], empty);
+        assert.deepEqual(out.errors, []);
+      });
+
+      it("a run over a removed unclaimed team's tombstone records no error and no compile status", async () => {
+        const statuses = new MemoryCompileStatusStore();
+        const { logger, lines } = recordingLogger();
+        // As removeUnclaimedTeam leaves the item, and with claim_by still on it, as an older tombstone could be.
+        const tombstone = toTeamRules({
+          slug: "a-1",
+          revision: 2,
+          monitors: "[]",
+          channels: {},
+          deleted_at: CLAIM_BY,
+          claim_by: CLAIM_BY,
+          delete_at: CLAIM_BY,
+        });
+        const live = rules("e2e", 1, [monitor({ name: "m" })]);
+        const h = createCompilerHandler({
+          source: source([tombstone, live]),
+          snapshotDir: dir,
+          engineStatus: new MemoryEngineStatusStore(),
+          rejections: new MemoryRejectionStore(),
+          network: NET,
+          statuses,
+          logger,
+          now: () => CLAIM_BY + 1,
+        });
+        assert.deepEqual(await h(event(trigger("e2e", 1))), { batchItemFailures: [] });
+        assert.equal(await statuses.get("a-1", NET), null);
+        assert.deepEqual(
+          lines.filter((l) => l.level === "error" || JSON.stringify(l.fields ?? {}).includes("a-1")),
+          [],
+        );
+      });
+
+      it("a scheduled run drops the monitor and records the reason; a claim brings it back", async () => {
+        let team: TeamRules = withClaimBy(CLAIM_BY);
+        let clock = CLAIM_BY - 1;
+        const statuses = new MemoryCompileStatusStore();
+        const points: { name: string; value: number }[] = [];
+        const gauge: Gauge = (name, _d, value) => points.push({ name, value });
+        const { logger } = recordingLogger();
+        const h = createCompilerHandler({
+          source: { teamRules: async () => [structuredClone(team)] },
+          snapshotDir: dir,
+          engineStatus: new MemoryEngineStatusStore(),
+          rejections: new MemoryRejectionStore(),
+          network: NET,
+          statuses,
+          logger,
+          now: () => clock,
+          gauge,
+        });
+        const published = () =>
+          readdirSync(join(dir, readCurrentVersion(dir)!, "triggers")).filter((f) => f.endsWith("_notify.json"));
+        await h(event(trigger("a-1", 1)));
+        assert.equal(published().length, 1);
+
+        clock = CLAIM_BY;
+        assert.deepEqual(await h({}), { published: true, version: "v2" });
+        assert.equal(published().length, 0);
+        assert.deepEqual((await statuses.get("a-1", NET))?.errors, [{ monitor: null, reason: UNCLAIMED_STOPPED }]);
+        assert.equal(
+          points.filter((p) => p.name === "TeamsWithMonitors").at(-1)?.value,
+          1,
+          "gauge counts the stored monitors",
+        );
+
+        team = withClaimBy(undefined);
+        assert.deepEqual(await h({}), { published: true, version: "v3" });
+        assert.equal(published().length, 1);
+        assert.equal(await statuses.get("a-1", NET), null);
+      });
+    });
+
+    it("fails the batch when the compile errors cannot be recorded, so SQS retries it", async () => {
+      const { logger } = recordingLogger();
+      const h = createCompilerHandler({
+        source: source([rules("e2e", 1, [monitor({ name: "bad", address: "0x1" })])]),
+        snapshotDir: dir,
+        engineStatus: new MemoryEngineStatusStore(),
+        rejections: new MemoryRejectionStore(),
+        network: NET,
+        statuses: { replace: async () => Promise.reject(new Error("throttled")) },
+        logger,
+      });
+      const e = event(trigger("e2e", 1));
+      assert.deepEqual((await h(e)).batchItemFailures, [{ itemIdentifier: e.Records[0].messageId }]);
+    });
+  });
+
+  it("needs the teams table, the snapshot directory and the network", () => {
+    assert.throws(() => compilerConfig({ LOOKOUT_TEAMS_TABLE: "t" }), /LOOKOUT_SNAPSHOT_DIR, LOOKOUT_NETWORK/);
+    assert.deepEqual(
+      compilerConfig({ LOOKOUT_TEAMS_TABLE: "t", LOOKOUT_SNAPSHOT_DIR: "/mnt/snapshots/x", LOOKOUT_NETWORK: "x" }),
+      { table: "t", snapshotDir: "/mnt/snapshots/x", network: "x", engineStaleSeconds: 180 },
+    );
+  });
+});

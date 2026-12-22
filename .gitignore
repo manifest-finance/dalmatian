@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+config/*.env
+*.auto.tfvars
+*.tfplan
+*.tfstate
+*.tfstate.*

@@ -1,0 +1,8 @@
+{
+  "schema": "lookout.alert.v1",
+  "kind": "heartbeat",
+  "source": "engine.ethereum-mainnet",
+  "network": "ethereum_mainnet",
+  "occurred_at": "2026-12-01T12:00:00Z",
+  "reason": "a heartbeat belongs to no monitor"
+}

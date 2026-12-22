@@ -1,0 +1,17 @@
+{
+  "acme_usdc_large_transfer_notify": {
+    "config": {
+      "arguments": [
+        "team_01JDSPIKEACME0000000000000",
+        "acme",
+        "USDC large transfer",
+        "HIGH"
+      ],
+      "language": "Python",
+      "script_path": "./rules/v2/triggers/scripts/lookout_notify.py",
+      "timeout_ms": 15000
+    },
+    "name": "acme: USDC large transfer Notify",
+    "trigger_type": "script"
+  }
+}

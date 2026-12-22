@@ -1,0 +1,11 @@
+Required Notice: Copyright Villcaso Corporation (https://usedalmatian.com)
+
+This software is licensed under the PolyForm Shield License 1.0.0; see LICENSE.
+
+src/compiler/scripts/*.py derive from Manifest's blockchain-monitor repository and src/alerts/ from its alerting repository, copyright Villcaso Corporation.
+
+The two fonts in src/mcp/assets/ are not covered by that licence. They are under the SIL Open Font
+License, Version 1.1, and unmodified from the @fontsource packages:
+
+  Newsreader-Light.woff2   Newsreader, from @fontsource/newsreader 5.3.1; licence in src/mcp/assets/Newsreader-OFL.txt
+  Inter-Regular.woff2      Inter, from @fontsource/inter 5.3.2; licence in src/mcp/assets/Inter-OFL.txt
