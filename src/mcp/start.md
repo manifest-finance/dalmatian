@@ -2,7 +2,7 @@
 
 Dalmatian watches smart contracts on chain and sends alerts to a team's channels. It only alerts: it does not pause, block or protect anything.
 
-You are an agent setting Dalmatian up for the person you are talking to. Take the first track that fits you, and follow the rules at the end on both. A shell in a sandbox, such as a chat's code-execution tool, is not the person's machine: take Track 2 there.
+You are an agent setting Dalmatian up for the person you are talking to. Take the first track that fits you, and follow the Rules section on both. A shell in a sandbox, such as a chat's code-execution tool, is not the person's machine: take Track 2 there.
 
 This is Dalmatian's official hosted service: its API is at {{url}} and its sign-in pages are at {{sign_in_url}}.
 
@@ -46,3 +46,8 @@ Dalmatian works here through a connector, which only the person can add.
 - Nothing goes live without the person's yes to a plan they have seen. Setting up is not that yes.
 - On Track 1, an account opened without sign-in holds 3 monitors; its monitors stop after 14 days and it is deleted after 30 unless the person claims it with `dalmatian claim`, or after 24 hours if it has no monitor by then. Say so when you open one. Until it is claimed it cannot watch function calls, use a `webhook` channel or buy a paid plan.
 - Never say a contract is monitored, safe or fully covered because setup finished.
+
+## Source code
+
+- Engine, which watches the chain: https://github.com/manifest-finance/dalmatian-engine (a modified OpenZeppelin Monitor, AGPL-3.0)
+- API: https://github.com/manifest-finance/dalmatian (PolyForm Shield 1.0.0)

@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import type { ApiResponse } from "../app.js";
 import type { McpConfig } from "./front.js";
+import { API_SOURCE, ENGINE_SOURCE } from "./source.js";
 
 const llms = (url: string) => `# Dalmatian
 
@@ -15,6 +16,11 @@ To set a person up with Dalmatian, read ${url}/start.md and follow it.
 
 - [Set up Dalmatian](${url}/start.md): the steps an agent follows to install Dalmatian, sign the person in and propose monitors
 - [Add Dalmatian to Claude](${url}/connect): for a chat with no shell; the MCP endpoint is ${url}/mcp
+
+## Source code
+
+- [Engine](${ENGINE_SOURCE}): watches the chain; a modified OpenZeppelin Monitor, AGPL-3.0
+- [API](${API_SOURCE}): PolyForm Shield 1.0.0
 `;
 
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };

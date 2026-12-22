@@ -40,3 +40,8 @@ Call `get_status` with the team and the monitor's name: it returns the monitor's
 - An event monitor sees only emitted events. Prefer it whenever the function emits one.
 - A `functions` monitor sees only transactions sent straight to the contract. It misses the same call made through a Safe, timelock, router or multicall, and it also alerts when the call reverted.
 - A native coin transfer (ETH, not a token) has no event. Dalmatian sees it only as the top-level `value` of transactions of addresses you name, so there is no chain-wide mode, and coin moved inside a contract call is not seen. Use `transaction` with the addresses pinned in the expression, such as `value >= 1000000000000000000000 AND (from == 0x… OR to == 0x…)` for 1,000 ETH, and ask which addresses to watch. Without the pin it also fires on transactions that only touch a watched contract. It also alerts when the transaction reverted.
+
+## Source code
+
+- Engine, which watches the chain: https://github.com/manifest-finance/dalmatian-engine (a modified OpenZeppelin Monitor, AGPL-3.0)
+- API: https://github.com/manifest-finance/dalmatian (PolyForm Shield 1.0.0)
