@@ -55,5 +55,11 @@
     "typescript": "~5.9",
     "typescript-eslint": "^8",
     "yaml": "^2"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "mocha": {
+      "minimatch": "^11.0.8"
+    }
   }
 }
