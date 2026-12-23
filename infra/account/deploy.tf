@@ -71,7 +71,7 @@ data "aws_iam_policy_document" "deploy_named" {
   # no condition key that tells a Policy write from any other attribute, so it stays. Accepted:
   # a queue policy can grant message access on this environment's queues only, and this role
   # already ships the code that reads them; it applies only main (docs/self-hosting.md,
-  # step 8), where a stack test (queue_policies_admit_only_the_alert_rule) pins both policies
+  # step 3), where a stack test (queue_policies_admit_only_the_alert_rule) pins both policies
   # to EventBridge's alert rule.
   # AddPermission, the other way to grant on a queue, is denied in NoData. The workload boundary
   # denies SetQueueAttributes, AddPermission and RemovePermission outright, so a queue policy

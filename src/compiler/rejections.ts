@@ -175,8 +175,8 @@ const PRINTABLE = /^[ -~]*$/;
 const HAS_URL = /(?:https?|wss?):\/\//i;
 
 /**
- * What the team is told about the engine's refusal, from an allowlist of the engine's per-monitor error forms
- *. Nothing is quoted unless the error belongs to exactly this one monitor and its
+ * What the team is told about the engine's refusal, from an allowlist of the engine's per-monitor error forms.
+ * Nothing is quoted unless the error belongs to exactly this one monitor and its
  * first fragment, bounded at the first "; " before anything else is read, has a known form:
  *
  * - "has an invalid expression '<expr>': <message>", where <expr> is (as redacted) one of the monitor's own stored

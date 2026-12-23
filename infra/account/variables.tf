@@ -171,7 +171,7 @@ variable "stripe_api_keys" {
   description = <<-EOT
     Per environment in stripe_environments, the Stripe key OpenTofu manages that account's
     catalogue and webhook endpoint with: a restricted key with the permissions docs/self-hosting.md
-    lists under "Restricted keys". Ephemeral: never stored in state or a saved plan, so it is
+    lists under "Stripe". Ephemeral: never stored in state or a saved plan, so it is
     passed on every plan and apply, for example
     TF_VAR_stripe_api_keys='{staging="rk_test_..."}'. Each must be a restricted key of the
     environment's mode in stripe_modes: rk_test_ in test mode, rk_live_ in live mode. Not the
