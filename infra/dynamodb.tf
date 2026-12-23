@@ -1,5 +1,5 @@
 # The control plane's tables must match src/store/dynamo-tables.ts (keys, indexes, and TTL
-# on plans.expires_at and teams.ttl); tests/stack.tftest.hcl checks the shapes. All on-demand.
+# on plans.expires_at, teams.ttl and alerts.expires_at); tests/stack.tftest.hcl checks the shapes. All on-demand.
 
 # Team items: team record, members, channels, monitors and the revision counter, under
 # pk/sk. The by-principal index maps a principal (user or org) to its teams.
@@ -84,7 +84,9 @@ resource "aws_dynamodb_table" "plans" {
   }
 }
 
-# Alert history, written by the router on delivery and read by /status and /alerts.
+# Alert history, written by the router on delivery and read by /status and /alerts. An alert
+# expires 90 days after its own time (src/domain/alert-retention.ts). The date of each
+# monitor's latest alert is an item of its own with no expires_at, so it outlives the alert.
 resource "aws_dynamodb_table" "alerts" {
   name                        = "${local.name}-alerts"
   billing_mode                = "PAY_PER_REQUEST"
@@ -120,6 +122,11 @@ resource "aws_dynamodb_table" "alerts" {
       attribute_name = "sk"
       key_type       = "RANGE"
     }
+  }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
   }
 
   point_in_time_recovery {

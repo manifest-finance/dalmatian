@@ -43,6 +43,7 @@ DYNAMODB_ENDPOINT=http://127.0.0.1:8000 npm test
 | `src/store/`                                     | Storage interfaces, the in-memory stores and the DynamoDB stores with their table definitions                                                  |
 | `src/secrets/`                                   | `SecretCipher` for channel secrets: `KmsCipher` when deployed, `LocalKeyCipher` locally                                                        |
 | `src/billing/`                                   | Paid-plan upgrades: the Stripe client, the upgrade and billing-portal decisions, the subscription sync, and the plan listing (`GET /v1/plans`) |
+| `src/public.ts`                                  | What anyone may read without a token: the index, the OpenAPI document and the plans; and which paths send CORS headers                         |
 | `src/compiler/`                                  | Rule compiler: monitors to engine snapshot, and the notify script it attaches                                                                  |
 | `test/contract/`                                 | The mock's `monitors`, `auth` and `control` tests, ported                                                                                      |
 | `test/support/server.ts`                         | Test server: the production app plus test-only seams                                                                                           |

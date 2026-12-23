@@ -13,6 +13,7 @@ import {
   toTeamRules,
   type TeamRulesSource,
 } from "../../src/compiler/lambda.js";
+import { monitorFingerprint, type EngineRejection } from "../../src/compiler/rejections.js";
 import { stopUnclaimed } from "../../src/compiler/unclaimed.js";
 import type { TeamRules } from "../../src/compiler/types.js";
 import { UNCLAIMED_STOPPED } from "../../src/domain/unclaimed.js";
@@ -335,8 +336,10 @@ describe("compiler Lambda", () => {
         });
         assert.deepEqual(await h(event(trigger("e2e", 1))), { batchItemFailures: [] });
         assert.equal(await statuses.get("a-1", NET), null);
+        // Without the folder, whose random name can hold the slug too: /tmp/lookout-compiler-lambda-1zrq4j.
+        const logged = (l: (typeof lines)[number]) => JSON.stringify({ ...l.fields, target: undefined });
         assert.deepEqual(
-          lines.filter((l) => l.level === "error" || JSON.stringify(l.fields ?? {}).includes("a-1")),
+          lines.filter((l) => l.level === "error" || logged(l).includes("a-1")),
           [],
         );
       });
@@ -373,11 +376,118 @@ describe("compiler Lambda", () => {
           1,
           "gauge counts the stored monitors",
         );
+        assert.equal(points.filter((p) => p.name === "MonitorsExcluded").at(-1)?.value, 0);
 
         team = withClaimBy(undefined);
         assert.deepEqual(await h({}), { published: true, version: "v3" });
         assert.equal(published().length, 1);
         assert.equal(await statuses.get("a-1", NET), null);
+      });
+    });
+
+    // infra/alarms.tf alarms on each of these two gauges.
+    describe("the gauges of monitors left out", () => {
+      const NOW = 1_000_000;
+      const bad = (name: string, more = {}) => monitor({ name, address: "0x1", ...more });
+      const remembered = (team: string, m: ReturnType<typeof monitor>): EngineRejection => ({
+        team,
+        monitor: m.name,
+        fingerprint: monitorFingerprint(m),
+        engineVersion: "1.7.0",
+        rulesVersion: "v1",
+        since: "2026-12-07T19:02:01Z",
+        detail: "has an invalid expression",
+      });
+
+      /** An apply, then a scheduled run that finds nothing to publish; both must report the same. */
+      async function leftOut(teams: TeamRules[], rejected: EngineRejection[] = []) {
+        const points: { name: string; value: number }[] = [];
+        const rejections = new MemoryRejectionStore();
+        await rejections.put(NET, { rejections: rejected, statusVersion: null }, 0);
+        const { logger, lines } = recordingLogger();
+        const h = createCompilerHandler({
+          source: source(teams),
+          snapshotDir: dir,
+          engineStatus: new MemoryEngineStatusStore(),
+          rejections,
+          network: NET,
+          statuses: new MemoryCompileStatusStore(),
+          logger,
+          now: () => NOW,
+          gauge: (name, _d, value) => points.push({ name, value }),
+        });
+        assert.deepEqual(await h(event(trigger("acme", 1))), { batchItemFailures: [] });
+        assert.equal(((await h({})) as { published: boolean }).published, false);
+        const values = (name: string) => points.filter((p) => p.name === name).map((p) => p.value);
+        const [excluded, engineRejected] = [values("MonitorsExcluded"), values("MonitorsEngineRejected")];
+        assert.equal(excluded.length, 2);
+        assert.equal(excluded[0], excluded[1]);
+        assert.equal(engineRejected.length, 2);
+        assert.equal(engineRejected[0], engineRejected[1]);
+        const line = lines.find((l) => l.msg === "monitors left out of the snapshot");
+        return {
+          excluded: excluded[0],
+          engineRejected: engineRejected[0],
+          codes: ((line?.fields?.errors ?? []) as { code: string }[]).map((e) => e.code),
+        };
+      }
+
+      it("are 0 when every monitor is used", async () => {
+        assert.deepEqual(await leftOut([rules("acme", 1, [monitor({ name: "ok" })])]), {
+          excluded: 0,
+          engineRejected: 0,
+          codes: [],
+        });
+      });
+
+      it("count an engine rejection apart from a monitor the compiler cannot use, and log the latter first", async () => {
+        const refused = monitor({ name: "refused" });
+        const teams = [rules("acme", 1, [refused, monitor({ name: "ok" })]), rules("globex", 1, [bad("bad")])];
+        assert.deepEqual(await leftOut(teams, [remembered("acme", refused)]), {
+          excluded: 1,
+          engineRejected: 1,
+          codes: ["invalid_address", "engine_rejected"],
+        });
+      });
+
+      it("log at most 50 errors, and cut engine rejections rather than the compiler's own", async () => {
+        const refused = Array.from({ length: 60 }, (_, i) => monitor({ name: `refused ${i}` }));
+        // compile() sorts by team, so without the reordering globex's error would come after the 50th.
+        const teams = [rules("acme", 1, refused), rules("globex", 1, [bad("bad")])];
+        const rejected = refused.map((m) => remembered("acme", m));
+        assert.deepEqual(await leftOut(teams, rejected), {
+          excluded: 1,
+          engineRejected: 60,
+          codes: ["invalid_address", ...Array<string>(49).fill("engine_rejected")],
+        });
+      });
+
+      it("count a team left out whole once", async () => {
+        const damaged = toTeamRules({ slug: "globex", revision: 1, monitors: "{" });
+        const out = await leftOut([rules("acme", 1, [monitor({ name: "ok" })]), damaged]);
+        assert.deepEqual(out, { excluded: 1, engineRejected: 0, codes: ["invalid_team"] });
+      });
+
+      it("count an unclaimed team's monitor until the team is stopped, and nothing of it afterwards", async () => {
+        const unclaimed = (claimBy: number) => ({ ...rules("a-1", 1, [bad("bad")]), claimBy });
+        assert.equal((await leftOut([unclaimed(NOW + 1)])).excluded, 1);
+        assert.deepEqual(await leftOut([unclaimed(NOW)]), {
+          excluded: 0,
+          engineRejected: 0,
+          codes: ["unclaimed_expired"],
+        });
+      });
+
+      it("leave out a paused monitor, though the log still lists it", async () => {
+        const teams = [rules("acme", 1, [bad("paused", { enabled: false }), monitor({ name: "ok" })])];
+        assert.deepEqual(await leftOut(teams), { excluded: 0, engineRejected: 0, codes: ["invalid_address"] });
+      });
+
+      it("count a monitor with several errors once", async () => {
+        const two = monitor({ name: "two", address: undefined, addresses: ["0x1", "0x2"] });
+        const out = await leftOut([rules("acme", 1, [two, bad("one")])]);
+        assert.ok(out.codes.length > 2, "the monitor has more than one error");
+        assert.equal(out.excluded, 2);
       });
     });
 

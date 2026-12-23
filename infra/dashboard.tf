@@ -16,6 +16,7 @@ locals {
   ops_alarm_names = concat(
     [for a in values(aws_cloudwatch_metric_alarm.dlq_depth) : a.alarm_name],
     [for a in values(aws_cloudwatch_metric_alarm.function_errors) : a.alarm_name],
+    [for a in values(aws_cloudwatch_metric_alarm.monitors_left_out) : a.alarm_name],
     aws_cloudwatch_metric_alarm.engine_running[*].alarm_name,
     aws_cloudwatch_metric_alarm.engine_stalled[*].alarm_name,
     aws_cloudwatch_metric_alarm.engine_network_not_watching[*].alarm_name,
@@ -29,6 +30,7 @@ locals {
       aws_cloudwatch_metric_alarm.stripe_webhook_failed.alarm_name,
       aws_cloudwatch_metric_alarm.billing_cleanup_overdue.alarm_name,
       aws_cloudwatch_metric_alarm.billing_cleanup_needs_operator.alarm_name,
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.alarm_name,
       aws_cloudwatch_metric_alarm.billing_sweeper_errors.alarm_name,
       aws_cloudwatch_metric_alarm.signup_sweeper_errors.alarm_name,
       aws_cloudwatch_metric_alarm.feedback_not_sent.alarm_name,
@@ -82,11 +84,12 @@ locals {
           annotations = { horizontal = [{ label = "engine-stalled", value = 300 }] }
         } }),
         merge(local.metric_widget, { properties = {
-          title = "Engine: watching, monitors compiled and excluded", region = local.region, stat = "Maximum", period = 300
+          title = "Engine: watching, monitors compiled and left out", region = local.region, stat = "Maximum", period = 300
           metrics = [
             [local.ns, "EngineNetworkWatching", "Network", var.engine_network],
             [".", "MonitorsEnabled", ".", ".", { yAxis = "right" }],
             [".", "MonitorsExcluded", ".", ".", { yAxis = "right" }],
+            [".", "MonitorsEngineRejected", ".", ".", { yAxis = "right" }],
           ]
         } }),
       ],

@@ -7,8 +7,8 @@
 #
 # Billing stays off until this is deployed in an environment and
 # billing_return_url is set. With no return URL there is no Checkout Session, so no duplicate
-# and no row; an empty partition costs one Query an hour, and the Stripe key is read only when a
-# row needs it.
+# and no row; an empty partition costs one Query an hour, and the Stripe key is not read. With
+# billing on, each run also reads the plans' prices from Stripe (below, billing_price_mismatch).
 #
 # Its role reaches only the BILLING_CLEANUP partition of the teams table, the Stripe API key
 # parameter, and the parameters key for that one parameter. infra/account/secrets.tf must name
@@ -84,11 +84,14 @@ module "billing_sweeper" {
   role_path            = local.workload_role_path
   policy_json          = data.aws_iam_policy_document.billing_sweeper.json
 
-  environment = {
+  environment = merge({
     LOOKOUT_TEAMS_TABLE              = aws_dynamodb_table.teams.name
     LOOKOUT_STRIPE_API_KEY_PARAMETER = local.stripe_parameters.api_key.name
     LOOKOUT_STRIPE_MODE              = var.stripe_mode
-  }
+    }, var.billing_return_url == null ? {} : {
+    # Billing is on, so the sweeper also compares the plans' prices with Stripe's.
+    LOOKOUT_BILLING_RETURN_URL = var.billing_return_url
+  })
 }
 
 resource "aws_cloudwatch_event_rule" "billing_sweeper" {
@@ -200,6 +203,47 @@ resource "aws_cloudwatch_metric_alarm" "billing_cleanup_needs_operator" {
   period              = 3600
   evaluation_periods  = 2
   datapoints_to_alarm = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+}
+
+# The public GET /plans states prices from src/domain/plans.ts and never asks Stripe. Whoever does
+# read a price from Stripe compares the two and logs PRICE_MISMATCH_MESSAGE (src/billing/catalogue.ts):
+# the sweeper on every run, and the API when it lists the plans or starts an upgrade. A sweeper run
+# that cannot read the price logs PRICE_CHECK_FAILED_MESSAGE (src/billing/sweeper.ts) and still
+# succeeds: its refunds and cancels do not depend on the price.
+resource "aws_cloudwatch_log_metric_filter" "billing_price_mismatch" {
+  for_each = {
+    api     = module.api.function_name
+    sweeper = module.billing_sweeper.function_name
+  }
+
+  name           = "${local.name}-billing-price-mismatch-${each.key}"
+  log_group_name = "/aws/lambda/${each.value}"
+  pattern        = "{ $.msg = \"plan price in Stripe is not the one GET /plans states\" || $.msg = \"plan price check failed\" }"
+
+  metric_transformation {
+    name          = "BillingPriceMismatch"
+    namespace     = "Lookout/${local.name}"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+# Two of the last three hours: one failed read (Stripe or SSM throttling) stays quiet, and a price
+# that differs, or that keeps failing to be read, does not. The sweeper repeats the line every hour.
+resource "aws_cloudwatch_metric_alarm" "billing_price_mismatch" {
+  alarm_name          = "${local.name}-billing-price-mismatch"
+  alarm_description   = "The price GET /plans shows everyone is not the price Stripe charges, or Stripe has no active price for the plan, or the hourly comparison keeps failing. The log line says which. Follow docs/self-hosting.md (A price that differs from Stripe) to correct the wrong one."
+  namespace           = "Lookout/${local.name}"
+  metric_name         = aws_cloudwatch_log_metric_filter.billing_price_mismatch["sweeper"].metric_transformation[0].name
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 3
+  datapoints_to_alarm = 2
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"

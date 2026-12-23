@@ -325,11 +325,25 @@ export interface AlertSummary {
   alerts24h: number;
 }
 
+/** Alert history. An alert expires ALERT_RETENTION_DAYS after its own time (src/domain/alert-retention.ts). */
 export interface AlertStore {
-  /** Alerts newest first, at most `limit`. `since` is epoch milliseconds. */
-  list(team: string, opts: { monitor?: string; since?: number; limit: number }): Promise<Alert[]>;
-  /** Per monitor: the latest alert time ever, and the count in the 24 hours before `now`. */
+  /**
+   * Alerts newest first, at most `limit`. `since` and `now` (default: the clock) are epoch milliseconds. Never returns
+   * an alert more than ALERT_RETENTION_DAYS old at `now`, whether or not it has been deleted yet.
+   */
+  list(team: string, opts: { monitor?: string; since?: number; now?: number; limit: number }): Promise<Alert[]>;
+  /**
+   * Per monitor: the count in the 24 hours before `now`, and the latest alert time, which outlives the alert. That is
+   * the later of the newest alert still kept under the monitor's name and the date recordLastAlert stored.
+   */
   summary(team: string, monitors: string[], now: number): Promise<Map<string, AlertSummary>>;
+  /**
+   * Keeps the date of a monitor's latest alert for after the alert itself has expired. It only moves forward, so late
+   * and repeated writes are safe.
+   */
+  recordLastAlert(team: string, monitor: string, at: string): Promise<void>;
+  /** Drops the dates recordLastAlert stored for monitors that were deleted, or created under a name used before. */
+  forgetLastAlerts(team: string, monitors: string[]): Promise<void>;
   /** Written by the alert path; not reachable over HTTP. Idempotent: recording the same alert again is a no-op. */
   record(team: string, alert: Alert): Promise<void>;
 }

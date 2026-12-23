@@ -177,6 +177,11 @@ run "tables_match_the_control_plane_store" {
   }
 
   assert {
+    condition     = aws_dynamodb_table.alerts.ttl[0].enabled && aws_dynamodb_table.alerts.ttl[0].attribute_name == "expires_at"
+    error_message = "alerts must expire by TTL on expires_at"
+  }
+
+  assert {
     condition     = aws_dynamodb_table.deliveries.ttl[0].attribute_name == "expires_at"
     error_message = "delivery progress items must expire by TTL"
   }
@@ -408,6 +413,11 @@ run "engine_image_and_contract" {
   }
 
   assert {
+    condition     = !contains(module.billing_sweeper.environment_keys, "LOOKOUT_BILLING_RETURN_URL")
+    error_message = "with billing off, the sweeper does not ask Stripe for prices"
+  }
+
+  assert {
     condition     = !contains(keys(module.api.environment), "LOOKOUT_CHECKOUT_PAUSED")
     error_message = "checkout is not paused unless checkout_paused is set"
   }
@@ -516,6 +526,11 @@ run "billing_return_url_reaches_the_api" {
   assert {
     condition     = nonsensitive(module.api.environment["LOOKOUT_BILLING_RETURN_URL"]) == "https://lookout.example/billing/return"
     error_message = "the return URL reaches the API"
+  }
+
+  assert {
+    condition     = nonsensitive(module.billing_sweeper.environment["LOOKOUT_BILLING_RETURN_URL"]) == "https://lookout.example/billing/return"
+    error_message = "with billing on, the sweeper compares the plans' prices with Stripe's"
   }
 }
 
@@ -1354,6 +1369,28 @@ run "billing_sweeper_runs_hourly_and_alarms" {
 
   assert {
     condition = (
+      { for k, f in aws_cloudwatch_log_metric_filter.billing_price_mismatch : k => f.log_group_name } == {
+        api     = "/aws/lambda/lookout-staging-api"
+        sweeper = "/aws/lambda/lookout-staging-billing-sweeper"
+      } &&
+      alltrue([
+        for f in aws_cloudwatch_log_metric_filter.billing_price_mismatch :
+        f.pattern == "{ $.msg = \"plan price in Stripe is not the one GET /plans states\" || $.msg = \"plan price check failed\" }" &&
+        f.metric_transformation[0].name == "BillingPriceMismatch"
+      ]) &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.metric_name == "BillingPriceMismatch" &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.period == 3600 &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.evaluation_periods == 3 &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.datapoints_to_alarm == 2 &&
+      aws_cloudwatch_metric_alarm.billing_price_mismatch.alarm_actions == toset([aws_sns_topic.ops.arn])
+    )
+    error_message = "a price that differs from Stripe, or cannot be compared, in two of three hours pages the ops topic; one failed comparison does not"
+  }
+
+  assert {
+    condition = (
       aws_cloudwatch_metric_alarm.billing_sweeper_errors.dimensions["FunctionName"] == "lookout-staging-billing-sweeper" &&
       aws_cloudwatch_metric_alarm.billing_sweeper_errors.period == 3600 &&
       aws_cloudwatch_metric_alarm.billing_sweeper_errors.datapoints_to_alarm == 1 &&
@@ -1402,6 +1439,33 @@ run "signup_sweeper_reaches_only_the_teams_table_and_runs_hourly" {
       aws_cloudwatch_metric_alarm.signup_sweeper_errors.dimensions["FunctionName"] == "lookout-staging-signup-sweeper"
     )
     error_message = "the schedule invokes the sweeper hourly, nothing retries a run, and a failed run alarms"
+  }
+}
+
+# Alert history: a missing grant here fails no alert and no request, it only logs a warning (src/alerts/router.ts,
+# src/app.ts), so nothing else would show it.
+run "alert_history_grants" {
+  command = plan
+
+  override_resource {
+    target = aws_dynamodb_table.alerts
+    values = { arn = "arn:aws:dynamodb:us-east-2:111111111111:table/lookout-staging-alerts" }
+  }
+
+  assert {
+    condition = [
+      for st in data.aws_iam_policy_document.router.statement : toset(st.actions)
+      if contains(st.resources, aws_dynamodb_table.alerts.arn)
+    ] == [toset(["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:GetItem", "dynamodb:Query"])]
+    error_message = "the router stores alerts (PutItem) and last-alert dates (UpdateItem), and may not delete alert history"
+  }
+
+  assert {
+    condition = anytrue([
+      for st in data.aws_iam_policy_document.api.statement :
+      contains(st.resources, aws_dynamodb_table.alerts.arn) && contains(st.actions, "dynamodb:Query") && contains(st.actions, "dynamodb:DeleteItem")
+    ])
+    error_message = "an apply reads and deletes the last-alert dates of deleted monitors"
   }
 }
 
@@ -1663,6 +1727,7 @@ run "ops_alarms_and_notifier" {
       for a in concat(
         values(aws_cloudwatch_metric_alarm.dlq_depth),
         values(aws_cloudwatch_metric_alarm.function_errors),
+        values(aws_cloudwatch_metric_alarm.monitors_left_out),
         aws_cloudwatch_metric_alarm.engine_running,
         aws_cloudwatch_metric_alarm.engine_stalled,
         aws_cloudwatch_metric_alarm.engine_network_not_watching,
@@ -1685,6 +1750,30 @@ run "ops_alarms_and_notifier" {
   assert {
     condition     = contains(keys(local.errored_functions), "api") && !contains(keys(local.errored_functions), "ops-notify")
     error_message = "the API's crashes raise the function error alarm; the notifier's own failures have a separate alarm"
+  }
+
+  # The compiler's gauges of monitors left out (src/compiler/lambda.ts, recordUsage), an alarm each.
+  assert {
+    condition = (
+      { for k, a in aws_cloudwatch_metric_alarm.monitors_left_out : a.alarm_name => a.metric_name } == {
+        "lookout-staging-monitors-excluded"        = "MonitorsExcluded"
+        "lookout-staging-monitors-engine-rejected" = "MonitorsEngineRejected"
+      } &&
+      alltrue([
+        for a in values(aws_cloudwatch_metric_alarm.monitors_left_out) :
+        a.namespace == "Lookout/lookout-staging" &&
+        a.dimensions == tomap({ Network = "ethereum_mainnet" }) &&
+        a.statistic == "Maximum" &&
+        a.period == 300 &&
+        a.evaluation_periods == 3 &&
+        a.datapoints_to_alarm == 3 &&
+        a.threshold == 0 &&
+        a.comparison_operator == "GreaterThanThreshold" &&
+        a.treat_missing_data == "notBreaching" &&
+        length(a.alarm_description) <= 1024
+      ])
+    )
+    error_message = "a monitor left out in three 5-minute periods in a row must raise the alarm for its cause, and one short drop must not"
   }
 
   # The text is the engine's own log line.
@@ -1935,6 +2024,7 @@ run "ops_dashboard_names_every_alarm" {
     condition = toset(local.ops_alarm_names) == toset(concat(
       [for a in values(aws_cloudwatch_metric_alarm.dlq_depth) : a.alarm_name],
       [for a in values(aws_cloudwatch_metric_alarm.function_errors) : a.alarm_name],
+      [for a in values(aws_cloudwatch_metric_alarm.monitors_left_out) : a.alarm_name],
       aws_cloudwatch_metric_alarm.engine_running[*].alarm_name,
       aws_cloudwatch_metric_alarm.engine_stalled[*].alarm_name,
       aws_cloudwatch_metric_alarm.engine_network_not_watching[*].alarm_name,
@@ -1948,14 +2038,15 @@ run "ops_dashboard_names_every_alarm" {
         aws_cloudwatch_metric_alarm.stripe_webhook_failed.alarm_name,
         aws_cloudwatch_metric_alarm.billing_cleanup_overdue.alarm_name,
         aws_cloudwatch_metric_alarm.billing_cleanup_needs_operator.alarm_name,
+        aws_cloudwatch_metric_alarm.billing_price_mismatch.alarm_name,
         aws_cloudwatch_metric_alarm.billing_sweeper_errors.alarm_name,
         aws_cloudwatch_metric_alarm.signup_sweeper_errors.alarm_name,
         aws_cloudwatch_metric_alarm.feedback_not_sent.alarm_name,
         aws_cloudwatch_metric_alarm.ops_notify_errors.alarm_name,
         aws_cloudwatch_metric_alarm.usage_rollup_errors.alarm_name,
       ],
-    )) && length(local.ops_alarm_names) == 24
-    error_message = "the dashboard's alarm row lists every alarm in the stack except alert-undelivered (24 with an engine)"
+    )) && length(local.ops_alarm_names) == 27
+    error_message = "the dashboard's alarm row lists every alarm in the stack except alert-undelivered (27 with an engine)"
   }
 
   assert {
@@ -1963,6 +2054,17 @@ run "ops_dashboard_names_every_alarm" {
       for row in local.dashboard_rows : sum([for w in row : w.width]) <= 24
     ]) && length(local.dashboard_rows) == 9
     error_message = "every widget fits the 24-column grid, in the ADR's seven sections (the API's route rankings and usage take two rows each)"
+  }
+
+  # Both gauges behind the monitors-* alarms, on one graph.
+  assert {
+    condition = length([
+      for w in flatten(local.dashboard_rows) : w if w.type == "metric" && try(
+        [for m in w.properties.metrics : m[1]] == ["EngineNetworkWatching", "MonitorsEnabled", "MonitorsExcluded", "MonitorsEngineRejected"],
+        false,
+      )
+    ]) == 1
+    error_message = "the dashboard graphs the monitors the compiler left out and those the engine rejected"
   }
 
   # Routes ranked both ways, so a slow route without errors is not cut by the limit behind failing ones.

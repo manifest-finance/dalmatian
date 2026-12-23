@@ -12,8 +12,70 @@ export const spec: any = {
     }
   ],
   "paths": {
+    "/": {
+      "get": {
+        "operationId": "getIndex",
+        "summary": "List what this API offers",
+        "security": [],
+        "description": "What this API offers. The links name the documentation, this OpenAPI description, the plans and where to sign in. The MCP links are present only when the deployment serves MCP, the sign-up link only when sign-up is open, and the upgrade link only when it takes new upgrades. The routes are every operation of this OpenAPI description, on every deployment.",
+        "responses": {
+          "200": {
+            "description": "The index",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiIndex"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApi",
+        "summary": "Get this OpenAPI description",
+        "security": [],
+        "description": "This OpenAPI description, with the deployment's own address in servers.",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenApiDocument"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/plans": {
+      "get": {
+        "operationId": "listPublicPlans",
+        "summary": "List plans, prices and how to upgrade, without a token",
+        "security": [],
+        "description": "The plans with their prices and limits, and how an agent starts an upgrade. Needs no token and never calls Stripe. GET /v1/plans, which needs a token, reads the price from Stripe; that is the price a checkout charges.",
+        "responses": {
+          "200": {
+            "description": "The plans, in the order of GET /v1/plans",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicPlans"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/.well-known/oauth-authorization-server": {
       "get": {
+        "operationId": "getSignInMetadata",
+        "summary": "Get the sign-in metadata",
         "security": [],
         "responses": {
           "200": {
@@ -42,6 +104,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "getMe",
+        "summary": "Get the caller and their teams",
         "responses": {
           "200": {
             "description": "The caller and their teams",
@@ -79,6 +143,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listPlans",
+        "summary": "List plans with the prices Stripe charges",
         "description": "Every plan in the catalogue: its id, its monitor limit, whether it can be bought with POST /v1/teams/{team}/upgrade, and the price of a plan that can. The same for every caller: it names no team and shows no subscription, customer or Stripe identifier. Any bearer the API accepts may read it, a person in no team and a team token included. The price is read from the Stripe price the plan's lookup_key names; when the deployment cannot read it (no Stripe configuration, no active price for the plan, a price that is not a flat recurring amount, such as a tiered price or one with no recurring interval, or a failed Stripe call) the plan is still listed with a null price, and this route never fails for that reason. A null price does not make the plan unpurchasable in the listing, but POST /upgrade answers 503 while the deployment has no active price for it.",
         "responses": {
           "200": {
@@ -117,6 +183,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "createTeam",
+        "summary": "Create a team",
         "description": "Creates a team. The caller becomes its owner, and the team starts on the personal plan's limit. A person's bearer only. A person may have created at most 10 teams that still exist.",
         "requestBody": {
           "required": true,
@@ -185,6 +253,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "signUp",
+        "summary": "Open an unclaimed account without a sign-in",
         "security": [],
         "description": "Opens an unclaimed team without a login. The response carries the team and a team token; no other call returns that token. The team must be claimed within 14 days (claim_by) or its monitors stop, and it is deleted after 30 days (delete_at). A team that has not applied a monitor 24 hours after it was opened, and is still unclaimed, is deleted then, which frees its place in the total cap; claim_by and delete_at do not show this. The hosted service allows 3 sign-ups per IP address per UTC day and limits the open (unclaimed) teams in total; a self-hosted service can set both.",
         "responses": {
@@ -227,6 +297,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "claimTeam",
+        "summary": "Claim an unclaimed account",
         "description": "Claims an unclaimed team for the caller, a person. The team becomes theirs on the personal plan. The team token in the body stays valid after the claim; the owner can revoke it like any token. Every refusal other than the created-teams limit (unknown team, wrong or revoked token, a token of another team, an already claimed or expired team) is the same 404 not_found.",
         "requestBody": {
           "required": true,
@@ -318,6 +390,8 @@ export const spec: any = {
         }
       ],
       "patch": {
+        "operationId": "updateTeam",
+        "summary": "Rename a team",
         "description": "Renames the team; the slug does not change. Owners only, with a person's bearer.",
         "requestBody": {
           "required": true,
@@ -383,6 +457,8 @@ export const spec: any = {
         }
       },
       "delete": {
+        "operationId": "deleteTeam",
+        "summary": "Delete a team",
         "description": "Deletes the team, its members, invites, channels and tokens. Refused while the team has any monitor, a live subscription or an upgrade in progress: prune the monitors, cancel through the billing portal, or let the upgrade finish first. The slug is not reused. A personal team cannot be deleted. Owners only, with a person's bearer.",
         "responses": {
           "204": {
@@ -457,6 +533,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listMembers",
+        "summary": "List a team's members",
         "description": "The team's people and organizations, ordered by principal. Team tokens are listed under /tokens, not here. Any member, team tokens included. Organization members are added by operators and can be removed here.",
         "responses": {
           "200": {
@@ -511,6 +589,8 @@ export const spec: any = {
         }
       ],
       "patch": {
+        "operationId": "updateMember",
+        "summary": "Change a member's role",
         "description": "Changes a member's role. A team always keeps at least one person as owner; an organization member's role does not count. Owners only, with a person's bearer.",
         "requestBody": {
           "required": true,
@@ -576,6 +656,8 @@ export const spec: any = {
         }
       },
       "delete": {
+        "operationId": "removeMember",
+        "summary": "Remove a member",
         "description": "Removes a member, a person or an organization. An owner may remove anyone; any person may remove themselves, which is leaving the team. A team always keeps at least one person as owner. A person's bearer only.",
         "responses": {
           "204": {
@@ -640,6 +722,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listInvites",
+        "summary": "List a team's open invites",
         "description": "The team's invites that are neither redeemed, revoked nor expired, never their codes. Owners only, with a person's bearer.",
         "responses": {
           "200": {
@@ -695,6 +779,8 @@ export const spec: any = {
         }
       },
       "post": {
+        "operationId": "createInvite",
+        "summary": "Invite a person to a team",
         "description": "Creates a one-time invite. The code is returned once; whoever redeems it with POST /v1/invites/accept joins the team with the invite's role. It expires after 7 days. A team holds at most 50 open invites. Owners only, with a person's bearer.",
         "requestBody": {
           "required": true,
@@ -779,6 +865,8 @@ export const spec: any = {
         }
       ],
       "delete": {
+        "operationId": "revokeInvite",
+        "summary": "Revoke an invite",
         "description": "Revokes an open invite; its code stops working. Owners only, with a person's bearer.",
         "responses": {
           "204": {
@@ -840,6 +928,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "acceptInvite",
+        "summary": "Accept an invite",
         "description": "Redeems an invite code: the caller joins its team with the invite's role and label, and the code stops working. A caller who is already a member gets the team back, and the code stays open. The code goes in the body, never the URL. A person's bearer only.",
         "requestBody": {
           "required": true,
@@ -908,6 +998,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "getMonitorSchema",
+        "summary": "Get the monitor schema",
         "responses": {
           "200": {
             "description": "Supported networks, severities, channel types and check parameters",
@@ -948,6 +1040,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listChannels",
+        "summary": "List a team's channels",
         "responses": {
           "200": {
             "description": "Channels of the team",
@@ -982,6 +1076,8 @@ export const spec: any = {
         }
       },
       "post": {
+        "operationId": "createChannel",
+        "summary": "Add a channel",
         "requestBody": {
           "required": true,
           "content": {
@@ -1055,6 +1151,8 @@ export const spec: any = {
         }
       ],
       "delete": {
+        "operationId": "deleteChannel",
+        "summary": "Delete a channel",
         "responses": {
           "204": {
             "description": "Channel deleted"
@@ -1108,6 +1206,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listTokens",
+        "summary": "List a team's tokens",
         "description": "The team's unrevoked tokens, never their secrets. A person's bearer only; a team token is refused.",
         "responses": {
           "200": {
@@ -1153,6 +1253,8 @@ export const spec: any = {
         }
       },
       "post": {
+        "operationId": "createToken",
+        "summary": "Create a team token",
         "description": "Issues a team-scoped bearer token for an agent or CI job. The value is returned once. A person's bearer only.",
         "requestBody": {
           "required": true,
@@ -1237,6 +1339,8 @@ export const spec: any = {
         }
       ],
       "delete": {
+        "operationId": "revokeToken",
+        "summary": "Revoke a team token",
         "description": "Revokes the token; the next request that presents it is refused. A person's bearer only.",
         "responses": {
           "204": {
@@ -1291,6 +1395,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listMonitors",
+        "summary": "List a team's monitors",
         "responses": {
           "200": {
             "description": "Monitors and the team revision",
@@ -1325,6 +1431,8 @@ export const spec: any = {
         }
       },
       "put": {
+        "operationId": "applyMonitors",
+        "summary": "Apply a set of monitors",
         "parameters": [
           {
             "name": "If-Match",
@@ -1445,6 +1553,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "planMonitors",
+        "summary": "Preview what an apply would change",
         "requestBody": {
           "required": true,
           "content": {
@@ -1525,6 +1635,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "getStatus",
+        "summary": "Get the status of a team's monitors",
         "responses": {
           "200": {
             "description": "Monitor states and recent alert counts",
@@ -1575,6 +1687,8 @@ export const spec: any = {
         }
       ],
       "get": {
+        "operationId": "listAlerts",
+        "summary": "List a team's alerts",
         "parameters": [
           {
             "name": "monitor",
@@ -1654,6 +1768,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "startUpgrade",
+        "summary": "Start an upgrade to a paid plan",
         "description": "Starts a paid-plan upgrade and returns a Stripe-hosted Checkout URL for a person to open and pay. Any member identity may start one, team tokens included, because only a person on Stripe's page can pay. Asking again for the same plan while the team's attempt is pending, with its expires_at more than 5 minutes away, returns that attempt unchanged, so an agent that asks twice gets the same link. A pending attempt for another plan, or one about to expire, is expired first. The response can show a state other than pending when the Stripe webhook moved the attempt before this request stored its Checkout response.",
         "requestBody": {
           "required": true,
@@ -1738,6 +1854,8 @@ export const spec: any = {
         }
       },
       "get": {
+        "operationId": "getUpgrade",
+        "summary": "Get the state of a team's upgrade",
         "description": "The team's current upgrade attempt, the team's current plan and limit, and its subscription's billing state. A pending attempt past its expires_at is resolved from Stripe, never from the clock alone, so a paid link is never reported expired. Poll until the state is terminal (complete, failed, expired, abandoned or duplicate). Any member identity may read it, team tokens included; it shows no card or invoice detail. To cancel, update the card or see invoices, an owner opens POST /billing-portal.",
         "responses": {
           "200": {
@@ -1789,6 +1907,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "openBillingPortal",
+        "summary": "Open the Billing Portal",
         "description": "Returns a Stripe Customer Portal URL for the team's Stripe Customer, where a person cancels the subscription, updates the card or views invoices; plan changes are not offered. Owners only, with a person's bearer; a team token is refused, because the portal shows the card's last four digits and can cancel the subscription. Starting an upgrade stays open to any member: only a person on Stripe's page can pay.",
         "responses": {
           "200": {
@@ -1870,6 +1990,8 @@ export const spec: any = {
         }
       ],
       "post": {
+        "operationId": "sendFeedback",
+        "summary": "Send feedback",
         "description": "Sends feedback, a bug report or a feature request to the people who build Dalmatian, or records a gap: something a person asked for that Dalmatian cannot do, sent by their agent without a confirmation. Any member may send it, team tokens included, so an agent can report a problem it or its user hit. A 201 means the submission is recorded; delivery to the Dalmatian team is best effort, and a submission that could not be delivered stays recorded for the team to read later. No reply comes back through the API. Never include secrets: a message or context that contains a recognisable credential (a team token, a webhook URL, a private key block, a cloud, payment or code-host API key, a bearer token or JWT, an RPC URL with its key) is refused with validation_failed and is not stored. Transaction hashes and contract addresses are fine. A team may send at most 20 feedback, bug and feature submissions per UTC day. A gap is never refused for volume, does not count toward that limit and is kept indefinitely; the Dalmatian team is emailed about the first 50 gaps of a team's UTC day, and later ones are stored only. An unclaimed team is the exception: its gaps count toward the 20 a day and are refused with 403 past them, they expire after 180 days as other submissions do, and nothing it sends is emailed.",
         "requestBody": {
           "required": true,
@@ -1937,6 +2059,8 @@ export const spec: any = {
     },
     "/webhooks/stripe": {
       "post": {
+        "operationId": "receiveStripeEvent",
+        "summary": "Receive a Stripe event",
         "security": [],
         "description": "Stripe's webhook endpoint, called by Stripe and never by the CLI. Authenticated by the Stripe-Signature header: HMAC-SHA256 with the endpoint's signing secret over \"<t>.<raw body>\", compared in constant time with every v1 value, with 300 seconds of timestamp tolerance. The handler does not apply an event's contents: it syncs the named subscription's current state from Stripe, so events may arrive late, twice or out of order. checkout.session.expired moves the attempt in its metadata to expired. An event without Dalmatian's metadata, or for an unknown team, changes nothing and is answered 200.",
         "parameters": [
@@ -2099,6 +2223,293 @@ export const spec: any = {
       }
     },
     "schemas": {
+      "ApiIndex": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "links",
+          "routes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "links": {
+            "type": "object",
+            "required": [
+              "openapi",
+              "plans",
+              "authorization",
+              "source"
+            ],
+            "description": "What the API offers, by name",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "url",
+                "description"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "description": "An absolute URL; one with {team} takes a team slug there"
+                },
+                "description": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "routes": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Every operation of this OpenAPI description, in its order",
+            "items": {
+              "type": "object",
+              "required": [
+                "method",
+                "path",
+                "summary"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "examples": [
+                    "GET"
+                  ]
+                },
+                "path": {
+                  "type": "string",
+                  "description": "As in this description, such as /v1/teams/{team}/monitors"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "OpenApiDocument": {
+        "type": "object",
+        "required": [
+          "openapi",
+          "info",
+          "servers",
+          "paths",
+          "components"
+        ],
+        "properties": {
+          "openapi": {
+            "type": "string"
+          },
+          "info": {
+            "type": "object"
+          },
+          "servers": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "url"
+              ],
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "paths": {
+            "type": "object"
+          },
+          "components": {
+            "type": "object"
+          }
+        }
+      },
+      "PublicPlans": {
+        "type": "object",
+        "required": [
+          "networks",
+          "plans",
+          "upgrade"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The chains this deployment watches, the same on every plan, such as ethereum_mainnet"
+          },
+          "plans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicPlan"
+            }
+          },
+          "upgrade": {
+            "$ref": "#/components/schemas/PublicUpgrade"
+          }
+        }
+      },
+      "PublicPlan": {
+        "type": "object",
+        "required": [
+          "plan",
+          "name",
+          "description",
+          "limits",
+          "price"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "plan": {
+            "type": "string",
+            "description": "The plan id, as in GET /v1/plans"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "object",
+            "required": [
+              "monitors"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "monitors": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "description": "Monitors a team can hold; null is unlimited"
+              }
+            }
+          },
+          "price": {
+            "description": "Null for a paid plan on a deployment that does not sell plans",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PublicPrice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PublicPrice": {
+        "type": "object",
+        "required": [
+          "amount",
+          "currency",
+          "interval",
+          "interval_count",
+          "display"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "In the currency's smallest unit: 9900 with currency usd is 99.00 USD"
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[a-z]{3}$",
+            "description": "ISO 4217 code in lower case"
+          },
+          "interval": {
+            "enum": [
+              "day",
+              "week",
+              "month",
+              "year"
+            ]
+          },
+          "interval_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "display": {
+            "type": "string",
+            "description": "The price as text, such as 99.00 USD per month, or free"
+          }
+        }
+      },
+      "PublicUpgrade": {
+        "type": "object",
+        "description": "How an agent starts an upgrade, or why this deployment takes none",
+        "required": [
+          "available"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Present when available is false"
+          },
+          "plans": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids of the plans that can be bought"
+          },
+          "method": {
+            "const": "POST"
+          },
+          "url": {
+            "type": "string",
+            "description": "The upgrade address; {team} is the team's slug"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "available": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "plans",
+            "method",
+            "url",
+            "steps"
+          ]
+        },
+        "else": {
+          "required": [
+            "reason"
+          ]
+        }
+      },
       "Plans": {
         "type": "object",
         "required": [
@@ -2182,7 +2593,7 @@ export const spec: any = {
           "amount": {
             "type": "integer",
             "minimum": 0,
-            "description": "In the currency's smallest unit, as Stripe's unit_amount: 2900 with currency usd is 29.00 USD"
+            "description": "In the currency's smallest unit, as Stripe's unit_amount: 9900 with currency usd is 99.00 USD"
           },
           "currency": {
             "type": "string",

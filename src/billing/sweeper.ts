@@ -22,15 +22,25 @@
 // store error) fails the invocation once every row has been tried, as does a failure to list the rows, and the
 // sweeper's error alarm reports it within the hour.
 //
+// The same hourly run compares each paid plan's price in Stripe with the one the public GET /plans states, which never
+// asks Stripe itself (checkedPrice in src/billing/catalogue.ts), so a difference is noticed whether or not anyone lists
+// the plans or upgrades. It runs after the rows, within RESERVE_MS, and only where billing is on. A comparison that fails,
+// for any reason, never fails the run, since the refunds and cancels do not depend on it: it is logged with
+// PRICE_CHECK_FAILED_MESSAGE. The price alarm in infra/billing.tf counts that line and a difference alike, and fires
+// when two of the last three hours had either.
+//
 // Wiring, from the environment infra/billing.tf sets:
 //   LOOKOUT_TEAMS_TABLE                the teams table (the BILLING_CLEANUP partition is the only one its role reaches)
-//   LOOKOUT_STRIPE_API_KEY_PARAMETER   the SSM SecureString holding the restricted key, read on the first row
+//   LOOKOUT_STRIPE_API_KEY_PARAMETER   the SSM SecureString holding the restricted key, read on the first Stripe call
+//   LOOKOUT_BILLING_RETURN_URL         set where billing is on, as for the API: the prices are then compared
 import type { Context } from "aws-lambda";
 import type { CleanupRow } from "../domain/billing.js";
+import { isPaid, PLANS } from "../domain/plans.js";
 import { jsonLogger, type Logger } from "../log.js";
 import { lazy, ssmParameterReader, type ParameterReader } from "../secrets/parameter.js";
 import { DynamoBillingStore, documentClient } from "../store/dynamo.js";
 import type { BillingStore } from "../store/types.js";
+import { checkedPrice, PRICE_BUDGET_MS } from "./catalogue.js";
 import { CleanupError, resumeCleanup, type CleanupOutcome } from "./cleanup.js";
 import { isRetryable, keyOfMode, StripeError, StripeHttpClient, stripeModeFrom, type StripeClient } from "./stripe.js";
 
@@ -38,6 +48,8 @@ import { isRetryable, keyOfMode, StripeError, StripeHttpClient, stripeModeFrom, 
 export const OVERDUE_MS = 24 * 3600_000;
 /** The log line infra/billing.tf's metric filter counts. Changing it changes the alarm. */
 export const OVERDUE_MESSAGE = "billing cleanup open past 24 hours";
+/** The log line infra/billing.tf's price filters count beside PRICE_MISMATCH_MESSAGE. Changing it changes the alarm. */
+export const PRICE_CHECK_FAILED_MESSAGE = "plan price check failed";
 /** Each row's Stripe calls share one budget, so one slow row cannot hold the rest past the Lambda's timeout. */
 export const ROW_BUDGET_MS = 60_000;
 /** The least budget a row is started with: room for its few Stripe calls when Stripe answers normally. */
@@ -50,6 +62,8 @@ export const MIN_START_MS = MIN_ROW_BUDGET_MS + RESERVE_MS;
 export interface SweeperDeps {
   store: BillingStore;
   stripe: StripeClient;
+  /** Compare the plans' prices with Stripe's on every sweep. Off where nothing is for sale: there may be no key. */
+  checkPrices?: boolean;
   logger?: Logger;
   now?: () => number;
 }
@@ -69,6 +83,8 @@ export interface SweepResult {
   overdue: number;
   /** Moved to needs_operator by this sweep: its refunds reached the cap (src/billing/cleanup.ts). */
   needsOperator: number;
+  /** Paid plans whose price Stripe was asked for and answered; 0 where billing is off. */
+  pricesCompared: number;
 }
 
 /** An error's class for the log: its name (an AWS SDK error's is the exception's), else its constructor's. */
@@ -76,6 +92,8 @@ function errorKind(e: unknown): string {
   const name = (e as Error)?.name;
   return name && name !== "Error" ? name : ((e as Error)?.constructor?.name ?? "Error");
 }
+
+const failureKind = (e: unknown) => (e instanceof StripeError ? `StripeError ${e.status}` : errorKind(e));
 
 /** When the row's current open period began: its creation, or its reopening if later. */
 export const openSince = (row: Pick<CleanupRow, "createdAt" | "reopenedAt">) =>
@@ -106,8 +124,26 @@ export const rowBudget = (remainingMs: number, rowsLeft: number) =>
   Math.min(ROW_BUDGET_MS, Math.max(MIN_ROW_BUDGET_MS, Math.floor((remainingMs - RESERVE_MS) / rowsLeft)));
 
 /**
+ * Compares every paid plan's price with Stripe's, in PRICE_BUDGET_MS altogether, and returns how many it compared. A
+ * failed lookup is logged, never thrown, and the next hour asks again.
+ */
+async function comparePrices(stripe: StripeClient, logger: Logger): Promise<number> {
+  const bounded = stripe.bounded(PRICE_BUDGET_MS);
+  let compared = 0;
+  for (const plan of PLANS.filter(isPaid)) {
+    try {
+      checkedPrice(logger, plan, await bounded.priceForLookupKey(plan.lookupKey));
+      compared++;
+    } catch (e) {
+      logger.error(PRICE_CHECK_FAILED_MESSAGE, { plan: plan.id, kind: failureKind(e) });
+    }
+  }
+  return compared;
+}
+
+/**
  * One sweep: resumes every open cleanup row in orderForSweep's order, each with rowBudget of the time left, while
- * `remainingMs()` leaves room for another row, then logs each row that is still open and overdue.
+ * `remainingMs()` leaves room for another row, logs each row that is still open and overdue, then compares the prices.
  */
 export function createCleanupSweeper(deps: SweeperDeps) {
   const { store } = deps;
@@ -124,6 +160,7 @@ export function createCleanupSweeper(deps: SweeperDeps) {
       deferred: 0,
       overdue: 0,
       needsOperator: 0,
+      pricesCompared: 0,
     };
     /** Failures a retry under the same key will not cure (a key or grant that is wrong, a store error). */
     const broken: string[] = [];
@@ -145,7 +182,7 @@ export function createCleanupSweeper(deps: SweeperDeps) {
         } catch (e) {
           // resumeCleanup has logged a failed step and recorded it on the row; a store error is logged here.
           outcome = "failed";
-          const kind = e instanceof StripeError ? `StripeError ${e.status}` : errorKind(e);
+          const kind = failureKind(e);
           logger.error("billing cleanup sweep: resume failed", { subscription, kind });
           if (!(e instanceof CleanupError) && !isRetryable(e)) broken.push(`${subscription} (${kind})`);
         }
@@ -188,10 +225,11 @@ export function createCleanupSweeper(deps: SweeperDeps) {
         broken.push(`sweep cursor (${kind})`);
       }
     }
+    if (deps.checkPrices) result.pricesCompared = await comparePrices(deps.stripe, logger);
     logger.info("billing cleanup sweep", { ...result });
     // Every row has been tried and checked; now fail the invocation, so the sweeper's error alarm reports a
     // configuration problem within the hour instead of 24 hours later through the overdue alarm.
-    if (broken.length) throw new Error(`billing cleanup sweep: ${broken.length} row(s) failed: ${broken.join(", ")}`);
+    if (broken.length) throw new Error(`billing cleanup sweep: ${broken.length} step(s) failed: ${broken.join(", ")}`);
     return result;
   };
 }
@@ -207,15 +245,17 @@ export function sweeperConfig(env: Record<string, string | undefined>) {
     table: env.LOOKOUT_TEAMS_TABLE!,
     apiKeyParameter: env.LOOKOUT_STRIPE_API_KEY_PARAMETER!,
     mode: stripeModeFrom(env.LOOKOUT_STRIPE_MODE),
+    checkPrices: Boolean(env.LOOKOUT_BILLING_RETURN_URL),
   };
 }
 
-/** The sweep the Lambda runs, wired from `env`; the key is read from SSM on the first row, not at cold start. */
+/** The sweep the Lambda runs, wired from `env`; the key is read from SSM on the first Stripe call, not at cold start. */
 export function sweeperFromEnv(env: Record<string, string | undefined>, read: ParameterReader = ssmParameterReader()) {
   const c = sweeperConfig(env);
   return createCleanupSweeper({
     store: new DynamoBillingStore(documentClient(), c.table),
     stripe: new StripeHttpClient({ apiKey: lazy(keyOfMode(c.mode, () => read(c.apiKeyParameter))) }),
+    checkPrices: c.checkPrices,
   });
 }
 

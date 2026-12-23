@@ -3,6 +3,7 @@
 // response is checked against the contract.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { PRICE_MISMATCH_MESSAGE } from "../../src/billing/catalogue.js";
 import { StripeHttpClient } from "../../src/billing/stripe.js";
 import { StripeError } from "../../src/billing/stripe.js";
 import {
@@ -176,6 +177,31 @@ describe("upgrade routes", () => {
       assert.equal(a.createdBy, "user_1");
       assert.deepEqual(a.request, params, "the stored request is exactly what was sent");
       assert.equal((await srv.stores.billing.get("acme")).customerId, [...stripe.customers.keys()][0]);
+    });
+
+    it("logs the alarmed line when Stripe charges another price than GET /plans states, and still sells the plan", async () => {
+      const mismatches = () => srv.errors.filter((e) => e.msg === PRICE_MISMATCH_MESSAGE).map((e) => e.fields?.team);
+      const price = stripe.prices.get("lookout_pro_monthly")!;
+      stripe.prices.clear();
+      assert.equal((await start()).status, 503);
+      assert.deepEqual(mismatches(), ["acme"], "no price in Stripe");
+
+      stripe.prices.set("lookout_pro_monthly", { ...price, unit_amount: 14900 });
+      assert.equal((await start()).status, 201);
+      assert.deepEqual(mismatches(), ["acme", "acme"], "another price");
+    });
+
+    it("logs no error when Stripe charges the price GET /plans states", async () => {
+      assert.equal((await start()).status, 201);
+      assert.deepEqual(srv.errors, []);
+    });
+
+    it("a logger that throws on that line does not fail the upgrade", async () => {
+      stripe.prices.get("lookout_pro_monthly")!.unit_amount = 14900;
+      srv.errors.push = () => {
+        throw new Error("log sink down");
+      };
+      assert.equal((await start()).status, 201);
     });
 
     it("refuses a plan that cannot be bought", async () => {

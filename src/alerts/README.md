@@ -23,10 +23,61 @@ dead-man sweep (not deployed; see Operations) ─▶ ops alarm when an engine's 
 
 ## Tables
 
-- **History**: the control plane's `alerts` table, written through its own `AlertStore` (`src/store`), so `/alerts` and `/status` read exactly what the router wrote. `record` is idempotent in both stores (conditional put on `team` + `<ISO time>#<id>`), and the id is derived from (team, monitor, tx, log_index), so a retry never doubles an alert. `log_index` is stored but not returned by the API.
+- **History**: the control plane's `alerts` table, written through its own `AlertStore` (`src/store`), so `/alerts` and `/status` read exactly what the router wrote. `record` is idempotent in both stores (conditional put on `team` + `<ISO time>#<id>`), and the id is derived from (team, monitor, tx, log_index), so a retry never doubles an alert. `log_index` is stored but not returned by the API. Alerts expire after 90 days ([Retention](#retention)).
 - **State**: `pk` only, TTL on `expires_at`. `dedupe#<alertId>` and `evt#<alertId>#<channel>` live 7 days, `fold#[team,channel,monitor]` (the last burst, open or closed, and the latest resolve applied) 2 days; `deadman#<entry>` and `health#[team,channel]` never expire. Replays after the 7 days (TTL deletion is lazy, so possibly later) are delivered again. Memory state is process-local.
 
 `dynamo-tables.ts` defines the state table (the alerts table is in `src/store/dynamo-tables.ts`); the OpenTofu module must match both.
+
+## Retention
+
+An alert is kept for 90 days after its own time (`ALERT_RETENTION_DAYS`, `src/domain/alert-retention.ts`). `record` stores `expires_at`, the table's TTL attribute. DynamoDB can take days to delete an expired item, so every read also bounds the age itself. Point-in-time recovery can restore the table to any moment of the last 35 days, and with it an alert deleted since.
+
+The date of each monitor's latest alert outlives the alert, for `last_alert_at`: one item per monitor under `team` = `last#<slug>`, `sk` = `<monitor>`, with no expiry. The router writes it beside the deliveries (`keepLastAlerts` in `router.ts`), at most 2 s and best effort: a failure logs `last alert date not stored` and changes nothing else. An apply removes the dates of the monitors it deletes, and of those it creates, whose name may have been used before; a failure there logs `last alert dates not removed`.
+
+Four things can leave a deleted monitor's date (its name and a time) behind. `status` does not show it, and creating a monitor under that name removes it:
+
+- The apply's removal failed.
+- The router looked the monitor up before the delete and wrote the date after it. This is left open. A transaction that also checks the team item can make an apply fail with a conflict while alerts arrive. A second look at the monitor, then a delete, would work, and its permission could be limited to the `last#` partitions; but it adds a read for every date written and a right to delete to the alert path, for a name and a time that nobody is shown.
+- `seed:last-alerts --run` wrote the date just after the delete, and its own removal was refused or it was killed before it. Running it again does not help: it now finds the monitor deleted and skips it.
+- The sweeper removed an unclaimed team that still had monitors. It does not remove dates, and the slug is never used again, so these stay.
+
+### Alerts stored before the TTL
+
+An alert stored without `expires_at` never expires, and a monitor that has not alerted since has no stored date. Two scripts fix that, once per environment. Both only read unless given `--run`, print counts only, refuse another account or any table but an alerts table with the expected keys, write at 25 items a second (`--rate`), and can be stopped and repeated at any point. The backfill's `--run` also refuses until the table's TTL is on. If the table already holds alerts more than 90 days old, also do step 2 once before step 1: from the deploy on, `status` reads no alert that old, so without a stored date it shows none. In order:
+
+1. Deploy the version with the TTL. The deploy switches the TTL on before it updates the Lambdas. That is harmless: until then the old code stores alerts without an expiry, and step 3 covers them. Then check that it is on (`TimeToLiveStatus` is `ENABLED` and `AttributeName` is `expires_at`), and count what is left to do. Both only read:
+
+   ```sh
+   aws dynamodb describe-time-to-live --region <region> --table-name lookout-<env>-alerts
+   aws dynamodb scan --region <region> --table-name lookout-<env>-alerts --select COUNT \
+     --filter-expression 'attribute_exists(team_monitor) AND attribute_not_exists(expires_at)'
+   ```
+
+   Once the first alert after the deploy has arrived, check that the router could store its date. This prints nothing when it could:
+
+   ```sh
+   aws logs filter-log-events --region <region> --log-group-name /aws/lambda/lookout-<env>-router \
+     --start-time <deploy time, epoch ms> --filter-pattern '"last alert date not stored"' \
+     --query 'events[].message' --output text
+   ```
+
+   `internal TimedOut` in a line is one slow write, which the monitor's next alert or step 2 repairs. `internal AccessDeniedException` means the router's role lacks `dynamodb:UpdateItem` on the alerts table, and every date is being lost.
+
+2. Store the last-alert dates, before any alert can expire. First a dry run with read-only credentials, then the same with `--run` and a writer role, which also needs `dynamodb:DeleteItem` on the alerts table: the script removes a date it has just written if the monitor was deleted at that moment. If it stops there with `AccessDeniedException`, that one date stays, also after a repeat. Repeat the dry run: `missing` is 0.
+
+   ```sh
+   npm run seed:last-alerts -- --table lookout-<env>-alerts --account <account id> --region <region>
+   ```
+
+3. Set the expiry, the same way. `missing_past_90_days` in the dry run is how many alerts DynamoDB then deletes within days, for good. After the run, the dry run's `missing` and the count from step 1 both equal `unreadable`, which is 0 unless some alert's time cannot be read.
+
+   ```sh
+   npm run backfill:alert-expiry -- --table lookout-<env>-alerts --account <account id> --region <region>
+   ```
+
+A run that ends with exit code 1 was stopped or failed, and is safe to repeat, or met alerts whose `at` is not a full ISO time (`unreadable`), which it leaves as they are. A mistyped argument prints the usage and ends with exit code 2.
+
+Reverting the TTL change does not switch the TTL off, and alerts that have an expiry still expire: the AWS provider takes a missing `ttl` block as no change. To stop deletion, set `enabled = false` in the block (`infra/dynamodb.tf`) and deploy that. Run step 3 again after rolling back past the TTL change and forward again: the older router stores alerts without an expiry. Run step 2 again if the router logged `last alert date not stored`; it works while that alert is still kept.
 
 ## Isolation
 
@@ -61,6 +112,8 @@ Every alarm below posts to the ops SNS topic, which sends email and, with `ops_d
 | The engine task is not running                                                                                  | `engine-not-running`                                                           |
 | The engine runs but sees no new block for 5 minutes, or its status file stops being relayed                     | `engine-stalled`                                                               |
 | The engine reports the network as not watching                                                                  | `engine-network-not-watching`                                                  |
+| The compiler cannot use a stored monitor, so it is left out of the rules                                        | `monitors-excluded`                                                            |
+| The engine refuses a monitor that apply accepted, so it is left out of the rules                                | `monitors-engine-rejected`                                                     |
 | The engine matched an alert but could not hand it to the ingest                                                 | `alert-undelivered`                                                            |
 | The ingest or the router fails, or alerts pile up between them                                                  | `ingest-errors`, `router-errors`, `delivery-backlog`, `delivery-dlq-not-empty` |
 | A malformed envelope or retry job                                                                               | `router-ops-alarm`                                                             |

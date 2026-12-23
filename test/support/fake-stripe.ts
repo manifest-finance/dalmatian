@@ -267,13 +267,13 @@ export class FakeStripe implements StripeClient {
 
   readonly customers = new Map<string, { team: string; email?: string }>();
   /**
-   * Active prices by lookup_key. The amount is a sandbox placeholder. Delete one to model a plan with no active price; set one with no unit_amount or no recurring interval
+   * Active prices by lookup_key. The amount is the one GET /plans states. Delete one to model a plan with no active price; set one with no unit_amount or no recurring interval
    * to model a tiered or a one-time price.
    */
   readonly prices = new Map<string, StripePrice>([
     [
       "lookout_pro_monthly",
-      { id: "price_pro", unit_amount: 2900, currency: "usd", recurring: { interval: "month", interval_count: 1 } },
+      { id: "price_pro", unit_amount: 9900, currency: "usd", recurring: { interval: "month", interval_count: 1 } },
     ],
   ]);
   /** The marked Billing Portal configurations Stripe holds: one, as infra/account/stripe.tf creates it. */

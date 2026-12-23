@@ -19,6 +19,7 @@ import {
   type Role,
 } from "../domain/teams.js";
 import { tokenPrincipal, type TokenRecord } from "../domain/tokens.js";
+import { laterDate, oldestKeptAlert } from "../domain/alert-retention.js";
 import type { Alert, Channel, Monitor, Team } from "../domain/types.js";
 import { isDue, isExpired, isUnclaimed } from "../domain/unclaimed.js";
 import { userPrincipal } from "../auth/verifier.js";
@@ -609,6 +610,8 @@ const DAY = 24 * 3600_000;
 
 export class MemoryAlertStore implements AlertStore {
   readonly alerts = new Map<string, Alert[]>();
+  /** Team, then monitor: the date of its latest alert (recordLastAlert). */
+  private readonly last = new Map<string, Map<string, string>>();
 
   private of(team: string): Alert[] {
     let list = this.alerts.get(team);
@@ -623,11 +626,21 @@ export class MemoryAlertStore implements AlertStore {
     if (!list.some((a) => a.id === alert.id && Date.parse(a.at) === at)) list.push({ ...alert });
   }
 
-  async list(team: string, opts: { monitor?: string; since?: number; limit: number }): Promise<Alert[]> {
+  async recordLastAlert(team: string, monitor: string, at: string): Promise<void> {
+    let dates = this.last.get(team);
+    if (!dates) this.last.set(team, (dates = new Map()));
+    const stored = dates.get(monitor);
+    if (!stored || Date.parse(at) > Date.parse(stored)) dates.set(monitor, new Date(at).toISOString());
+  }
+
+  async forgetLastAlerts(team: string, monitors: string[]): Promise<void> {
+    for (const m of monitors) this.last.get(team)?.delete(m);
+  }
+
+  async list(team: string, opts: { monitor?: string; since?: number; now?: number; limit: number }): Promise<Alert[]> {
+    const from = Math.max(opts.since ?? 0, oldestKeptAlert(opts.now ?? Date.now()));
     return this.of(team)
-      .filter(
-        (a) => (opts.monitor === undefined || a.monitor === opts.monitor) && Date.parse(a.at) >= (opts.since ?? 0),
-      )
+      .filter((a) => (opts.monitor === undefined || a.monitor === opts.monitor) && Date.parse(a.at) >= from)
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, opts.limit)
       .map((a) => ({ ...a }));
@@ -636,10 +649,10 @@ export class MemoryAlertStore implements AlertStore {
   async summary(team: string, monitors: string[], now: number): Promise<Map<string, AlertSummary>> {
     const out = new Map<string, AlertSummary>();
     for (const name of monitors) {
-      const mine = this.of(team).filter((a) => a.monitor === name);
+      const mine = this.of(team).filter((a) => a.monitor === name && Date.parse(a.at) >= oldestKeptAlert(now));
       const latest = mine.reduce<Alert | null>((x, a) => (!x || Date.parse(a.at) > Date.parse(x.at) ? a : x), null);
       out.set(name, {
-        lastAlertAt: latest?.at ?? null,
+        lastAlertAt: laterDate(latest?.at, this.last.get(team)?.get(name)),
         alerts24h: mine.filter((a) => Date.parse(a.at) >= now - DAY).length,
       });
     }

@@ -6,4 +6,4 @@
 // (team, monitor, tx, log_index), so a retried record never writes twice.
 import type { AlertStore } from "../store/types.js";
 
-export type AlertHistory = Pick<AlertStore, "record">;
+export type AlertHistory = Pick<AlertStore, "record" | "recordLastAlert">;

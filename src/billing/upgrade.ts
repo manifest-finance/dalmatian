@@ -20,6 +20,7 @@ import type { PaidPlan } from "../domain/plans.js";
 import { ApiError } from "../errors.js";
 import type { Logger } from "../log.js";
 import type { BillingStore } from "../store/types.js";
+import { checkedPrice } from "./catalogue.js";
 import { isRetryable, StripeError, type StripeCheckoutSession, type StripeClient } from "./stripe.js";
 
 /** A `reserving` attempt older than this cannot still have a live request (the API Lambda's timeout is 29 s). */
@@ -242,8 +243,9 @@ export class Upgrades {
       if (ownerLive(billing)) throw alreadySubscribed();
 
       const price = await stripe.priceForLookupKey(plan.lookupKey);
+      // A difference does not stop the sale: Stripe's page shows the person the amount before they pay.
+      checkedPrice(this.deps.logger, plan, price, { team });
       if (!price) {
-        this.deps.logger.error("no Stripe price for plan", { team, plan: plan.id, lookupKey: plan.lookupKey });
         throw unavailable(`plan ${plan.id} cannot be bought yet`);
       }
       const id = newAttemptId();

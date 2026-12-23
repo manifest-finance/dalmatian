@@ -119,14 +119,19 @@ describe("telemetry: compiler usage gauges", () => {
       { slug: "b", id: "b", monitors: [] },
       { slug: "c", id: "c", monitors: null },
     ] as unknown as TeamRules[];
-    recordUsage(r.gauge, NET, teams, 2, 1);
+    recordUsage(r.gauge, NET, teams, 2, [
+      { team: "a", monitor: "m", index: 0, code: "invalid_event", reason: "r" },
+      { team: "c", monitor: null, index: null, code: "invalid_team", reason: "r" },
+      { team: "a", monitor: "n", index: 1, code: "engine_rejected", reason: "r" },
+    ]);
     assert.deepEqual(
       r.points.map((p) => [p.name, p.value, Object.keys(p.dims)]),
       [
         ["Teams", 3, []],
         ["TeamsWithMonitors", 1, []],
         ["MonitorsEnabled", 2, ["Network"]],
-        ["MonitorsExcluded", 1, ["Network"]],
+        ["MonitorsExcluded", 2, ["Network"]],
+        ["MonitorsEngineRejected", 1, ["Network"]],
       ],
     );
   });
