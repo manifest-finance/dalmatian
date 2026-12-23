@@ -8,11 +8,9 @@ Resources keep the project's earlier name, Lookout: `lookout-<env>-*`, where `<e
 
 ## Why the live environment is called "staging"
 
-**In this project `staging` is the live environment, not a test copy.** The hosted service at
-`https://api.usedalmatian.com` runs in it, with real customers and real payments. It was the first environment
-built, and it kept its name when it went live, because the name is part of every table, queue, key and role:
-renaming it would mean replacing them all. The hosted service has no `prod`; the configuration accepts that name,
-but it has never been deployed.
+**In this project `staging` is the one live environment, not a test copy.** The hosted service at
+`https://api.usedalmatian.com` runs in it. It was the first environment built, and it kept its name when it went
+live, because the name is part of every table, queue, key and role: renaming it would mean replacing them all.
 
 For your own copy, `staging` and `prod` are only labels. Use one, and treat it as live whichever you choose. Two
 defaults differ:
