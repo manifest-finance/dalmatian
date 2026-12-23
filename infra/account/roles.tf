@@ -77,8 +77,8 @@ locals {
     }
   }
 
-  # suspend_pull_request_plans removes every plan role without editing the environment map
-  # (the migration in docs/self-hosting.md keeps pull requests away from old state).
+  # suspend_pull_request_plans removes every plan role without editing the environment map.
+  # It is for a migration only (variables.tf), to keep pull requests away from old state.
   plan_envs = { for env, e in local.envs : env => e if e.pull_request_plans && !var.suspend_pull_request_plans }
 
   # The only managed policies infra/ attaches (infra/engine.tf, infra/modules/lambda-function).

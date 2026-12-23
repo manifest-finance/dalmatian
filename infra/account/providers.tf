@@ -20,7 +20,7 @@ provider "aws" {
 # still refreshes and destroys its objects with this provider, and validation no longer asks for
 # its key once it leaves stripe_environments: the administrator must keep passing its real key
 # in stripe_api_keys until that teardown apply has succeeded (docs/self-hosting.md, "Switching an
-# environment off"). stripe.tf explains the rest.
+# environment to live mode", step 2). stripe.tf explains the rest.
 #
 # The key is passed only when stripe_modes agrees with the mode the environment's objects were
 # recorded in (module.stripe_mode). Otherwise that record's postcondition fails the plan, and

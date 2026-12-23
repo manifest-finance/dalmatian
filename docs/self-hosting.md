@@ -220,6 +220,21 @@ sleep and the parameter. Stop if the parameter would be updated in place, becaus
 Events sent during the rotation can be lost, and running functions keep the old secret until they restart. Rotate
 when no checkout is in progress, restart the API functions, and process any events the new endpoint did not receive.
 
+### Failed webhook deliveries
+
+The alarm `lookout-<env>-stripe-webhook-failed` means the API answered `500` to a Stripe event and Stripe will send it
+again: for up to three days in live mode, but only three times over a few hours in a sandbox. Stripe can disable an
+endpoint that keeps failing.
+
+1. Find the cause in `/aws/lambda/lookout-<env>-api`. The line `stripe webhook failed; stripe will retry` has the kind of
+   failure; a Stripe error adds its status, type, code and request id. The line
+   `stripe webhook: signing secret unavailable` means the API could not read the parameter with the endpoint's secret.
+   Its `detail` says why; usually the parameter does not exist yet.
+2. Fix it. A `403` from Stripe is a permission missing from the API's restricted key.
+3. If Stripe still has retries left, the next one then succeeds. To send an event again yourself, use **Resend** on it
+   in the Stripe Dashboard (up to 15 days after it was created), or
+   `stripe events resend <event_id> --webhook-endpoint=<endpoint_id>` (up to 30 days). In live mode, add `--live`.
+
 ### Duplicate cleanup
 
 When a second paid subscription reaches a team that already has one, the service cancels it and refunds its first
