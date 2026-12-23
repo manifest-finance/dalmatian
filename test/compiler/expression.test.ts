@@ -6,6 +6,7 @@ import {
   MAX_NESTING,
   parseEvent,
   parseExpression,
+  transactionExpressionError,
   type ParsedEvent,
 } from "../../src/compiler/index.js";
 
@@ -89,6 +90,24 @@ describe("grammarValidator", () => {
       grammarValidator("value > 5 AND to == 0x01", ctx([transfer, approval]))!,
       /"to", which event Approval\(address,address,uint256\) does not declare/,
     );
+  });
+});
+
+describe("transactionExpressionError", () => {
+  it("accepts the transaction fields", () => {
+    assert.equal(transactionExpressionError("value > 1 AND from == 0x01"), null);
+  });
+
+  it("refuses gas_used anywhere in the text, also inside quotes", () => {
+    for (const expr of [
+      "gas_used > 1",
+      "input contains 'gas_used'",
+      "input == gas_used",
+      "value.gas_used > 1",
+      "value > 1 AND input != xgas_usedx",
+    ]) {
+      assert.match(transactionExpressionError(expr) ?? "accepted", /cannot use gas_used/, expr);
+    }
   });
 });
 

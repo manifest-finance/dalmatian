@@ -219,7 +219,8 @@ export function transactionExpressionError(expression: string): string | null {
   let reason: string | null = null;
   if ("reason" in read) {
     reason = read.reason;
-  } else if (read.names.includes("gas_used")) {
+  } else if (expression.includes("gas_used")) {
+    // The whole text counts, so a mention inside quotes is refused too.
     reason =
       "transaction.expression cannot use gas_used: the engine would fetch a receipt for every transaction in every block";
   } else {
