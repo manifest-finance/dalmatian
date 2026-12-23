@@ -1673,6 +1673,7 @@ run "ops_alarms_and_notifier" {
           aws_cloudwatch_metric_alarm.api_5xx,
           aws_cloudwatch_metric_alarm.api_latency,
           aws_cloudwatch_metric_alarm.delivery_backlog,
+          aws_cloudwatch_metric_alarm.delivery_gave_up,
           aws_cloudwatch_metric_alarm.stripe_webhook_failed,
         ],
       ) :
@@ -1703,6 +1704,22 @@ run "ops_alarms_and_notifier" {
       aws_cloudwatch_metric_alarm.alert_undelivered.treat_missing_data == "notBreaching"
     )
     error_message = "one failed notify run in the engine's log must raise the undelivered-alert alarm"
+  }
+
+  # Which log lines the pattern matches is test/alerts/give-up-filter.test.ts's to check: it evaluates the
+  # pattern in alarms.tf, and a copy of it here would only compare it with itself.
+  assert {
+    condition = (
+      aws_cloudwatch_log_metric_filter.delivery_gave_up.log_group_name == "/aws/lambda/lookout-staging-router" &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.namespace == aws_cloudwatch_log_metric_filter.delivery_gave_up.metric_transformation[0].namespace &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.metric_name == aws_cloudwatch_log_metric_filter.delivery_gave_up.metric_transformation[0].name &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.evaluation_periods == 1 &&
+      aws_cloudwatch_metric_alarm.delivery_gave_up.treat_missing_data == "notBreaching"
+    )
+    error_message = "one alert given up on for a reason the team's destination does not explain must raise the alarm"
   }
 
   # The notifier's failures go to the email-only health topic, never to the topic it handles.
@@ -1927,6 +1944,7 @@ run "ops_dashboard_names_every_alarm" {
         aws_cloudwatch_metric_alarm.api_5xx.alarm_name,
         aws_cloudwatch_metric_alarm.api_latency.alarm_name,
         aws_cloudwatch_metric_alarm.delivery_backlog.alarm_name,
+        aws_cloudwatch_metric_alarm.delivery_gave_up.alarm_name,
         aws_cloudwatch_metric_alarm.stripe_webhook_failed.alarm_name,
         aws_cloudwatch_metric_alarm.billing_cleanup_overdue.alarm_name,
         aws_cloudwatch_metric_alarm.billing_cleanup_needs_operator.alarm_name,
@@ -1936,8 +1954,8 @@ run "ops_dashboard_names_every_alarm" {
         aws_cloudwatch_metric_alarm.ops_notify_errors.alarm_name,
         aws_cloudwatch_metric_alarm.usage_rollup_errors.alarm_name,
       ],
-    )) && length(local.ops_alarm_names) == 23
-    error_message = "the dashboard's alarm row lists every alarm in the stack except alert-undelivered (23 with an engine)"
+    )) && length(local.ops_alarm_names) == 24
+    error_message = "the dashboard's alarm row lists every alarm in the stack except alert-undelivered (24 with an engine)"
   }
 
   assert {

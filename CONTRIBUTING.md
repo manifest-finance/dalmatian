@@ -31,7 +31,7 @@ npm test
 npm run build
 ```
 
-CI also runs the DynamoDB tests, which `npm test` skips unless `DYNAMODB_ENDPOINT` is set. Run them when you change `src/store/` or anything that depends on it; the [README](README.md#build-and-test) has the commands.
+CI also runs the DynamoDB tests, which `npm test` skips unless `DYNAMODB_ENDPOINT` is set. Run them when you change `src/store/` or anything that depends on it; [docs/development.md](docs/development.md#commands) has the commands.
 
 If you change `infra/`, run its offline checks too. They need [OpenTofu](https://opentofu.org) 1.11 or later and no AWS access, but `tofu init` downloads the providers:
 

@@ -4,7 +4,7 @@
 //   npm run check:workos -- --env <file>      # another WorkOS environment
 //   npm run check:workos -- --org org_123     # also refresh into an organization
 //   npm run check:workos -- --env <file> --api https://api.example.com \
-//     --org org_123 --team e2e --tokens       # against the deployed API
+//     --org org_123 --team <slug> --tokens    # against the deployed API
 //
 // By default it serves this API in-process from the given env file. With --api it
 // serves nothing and targets that deployed API instead. Either way it reads the

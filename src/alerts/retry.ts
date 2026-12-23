@@ -78,8 +78,8 @@ export interface OpsAlarmEvent {
  * Ops alarms are CloudWatch: LogOpsAlarm writes a structured log line and an
  * EMF metric, and CloudWatch alarms on those metrics go to the ops
  * topic, deduplicated by condition. Systemic delivery failures
- * page from aggregate metrics (DeliveryDeadLettered across teams, retry queue
- * age and backlog), never one customer's broken destination: that marks the
+ * page from the alarms in infra/alarms.tf (delivery-gave-up, delivery-backlog,
+ * the delivery DLQ), never one customer's broken destination: that marks the
  * channel unhealthy instead (state.ts).
  */
 export interface OpsAlarm {

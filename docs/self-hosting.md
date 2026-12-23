@@ -4,7 +4,19 @@ How to run the service in your own AWS account. This is not a supported product,
 used in the maintainers' own setup, so read each plan before you apply it. The [licence](../LICENSE) applies: you
 may not use the software to provide a product that competes with it.
 
-`<env>` below is `staging` or `prod`. Resources keep the project's earlier name, Lookout: `lookout-<env>-*`.
+Resources keep the project's earlier name, Lookout: `lookout-<env>-*`, where `<env>` is `staging` or `prod`.
+
+## Why the live environment is called "staging"
+
+**In this project `staging` is the one live environment, not a test copy.** The hosted service at
+`https://api.usedalmatian.com` runs in it. It was the first environment built, and it kept its name when it went
+live, because the name is part of every table, queue, key and role: renaming it would mean replacing them all.
+
+For your own copy, `staging` and `prod` are only labels. Use one, and treat it as live whichever you choose. Two
+defaults differ:
+
+- `infra/account` sets up `staging` only. [Step 4](#steps) says how to add `prod`.
+- Stripe starts in test mode for `staging` and in live mode for `prod` ([Stripe mode](#stripe-mode)).
 
 ## What you need
 
@@ -147,7 +159,7 @@ Repeat 2 and 3 when the public API URL changes.
 Sign-up without an account (`max_unclaimed_teams` above 0) lets an agent open a team that a person claims within 14
 days. Claiming needs WorkOS sign-up open to any email address.
 
-`npm run check:workos` checks a sign-in environment end to end; the README describes it.
+`npm run check:workos` checks a sign-in environment end to end; [configuration.md](configuration.md#identity-environments) describes it.
 
 ## Stripe
 

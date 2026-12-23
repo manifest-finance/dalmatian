@@ -162,8 +162,9 @@ export async function dispatch(
       if (!(await deps.state.settle(id, channel.name, owner, { status: "dead" }))) {
         deps.logger.info("delivery lease lost before commit", { ...fields, seq: at.seq });
       }
-      // No page: one customer's destination is not an incident. The metric feeds
-      // the aggregate alarm, and a rejected destination is marked unhealthy.
+      // The delivery-gave-up alarm (infra/alarms.tf) matches this line's msg, type, reason and error:
+      // it fires for what one customer's destination cannot explain. A refused destination raises
+      // nothing; it is marked unhealthy.
       deps.logger.error("delivery dead-lettered", { ...fields, reason, attempt: intent.attempt, error: intent.error });
       deps.metric("DeliveryDeadLettered", { type: channel.type, reason }, 1, fields);
       return "dead";

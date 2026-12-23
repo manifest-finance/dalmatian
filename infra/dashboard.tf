@@ -25,6 +25,7 @@ locals {
       aws_cloudwatch_metric_alarm.api_5xx.alarm_name,
       aws_cloudwatch_metric_alarm.api_latency.alarm_name,
       aws_cloudwatch_metric_alarm.delivery_backlog.alarm_name,
+      aws_cloudwatch_metric_alarm.delivery_gave_up.alarm_name,
       aws_cloudwatch_metric_alarm.stripe_webhook_failed.alarm_name,
       aws_cloudwatch_metric_alarm.billing_cleanup_overdue.alarm_name,
       aws_cloudwatch_metric_alarm.billing_cleanup_needs_operator.alarm_name,

@@ -15,7 +15,8 @@
 //
 // Dead letters have no queue of their own yet: each is written as an error log line with the
 // whole letter (it carries no secret and no destination response text, retry.ts) and counted
-// by the DeliveryDeadLettered metric dispatch.ts emits, which the systemic alarms watch.
+// by the DeliveryDeadLettered metric dispatch.ts emits. The delivery-gave-up alarm (infra/alarms.tf)
+// reads dispatch.ts's own dead-letter line, not this one.
 import type { Context, SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { jsonLogger, type Logger } from "../log.js";

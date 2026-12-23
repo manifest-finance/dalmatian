@@ -18,7 +18,7 @@ engine notify script
                                             retryable ─▶ next-step retry job (retry.ts) ─▶ retry-handler.ts
                                             permanent ─▶ dead letter + channel marked unhealthy
                                             8th failure or older than 6 h ─▶ dead letter
-dead-man sweep (each minute) ─▶ ops alarm when an engine's heartbeats stop
+dead-man sweep (not deployed; see Operations) ─▶ ops alarm when an engine's heartbeats stop
 ```
 
 ## Tables
@@ -54,13 +54,31 @@ Channel URLs are customer input and envelope text carries on-chain strings anyon
 
 ## Operations
 
-Ops alarms are CloudWatch: `LogOpsAlarm` writes a log line and an EMF metric, and alarms on those metrics go to the ops topic, deduplicated by condition (the alarm `id`; dead-man transitions also carry a stable `transition` id). Malformed envelopes and jobs and dead-man transitions raise ops alarms. One customer's broken destination does not page: a permanent refusal marks the channel unhealthy (`health#`, cleared by the next success) for team status, and its dead letter and metrics remain as evidence. Systemic failures page from aggregate alarms: `DeliveryDeadLettered` across teams, retry queue age and backlog, router DLQ depth.
+Every alarm below posts to the ops SNS topic, which sends email and, with `ops_discord_enabled`, posts to a Discord channel (`infra/alarms.tf`). `LogOpsAlarm` writes a log line that `router-ops-alarm` counts, and an EMF metric.
 
-## Limits of the deployed router
+| What stops                                                                                                      | Alarm                                                                          |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| The engine task is not running                                                                                  | `engine-not-running`                                                           |
+| The engine runs but sees no new block for 5 minutes, or its status file stops being relayed                     | `engine-stalled`                                                               |
+| The engine reports the network as not watching                                                                  | `engine-network-not-watching`                                                  |
+| The engine matched an alert but could not hand it to the ingest                                                 | `alert-undelivered`                                                            |
+| The ingest or the router fails, or alerts pile up between them                                                  | `ingest-errors`, `router-errors`, `delivery-backlog`, `delivery-dlq-not-empty` |
+| A malformed envelope or retry job                                                                               | `router-ops-alarm`                                                             |
+| Discord or Slack stays unreachable or refuses our message as malformed, or a channel secret cannot be decrypted | `delivery-gave-up`                                                             |
 
-- Dead letters are error log lines plus the `DeliveryDeadLettered` metric.
-- The dead-man sweep has no schedule, and the deployed router records no heartbeats.
-- The delivery Lambdas have no network-level egress control. Destination addresses are checked when the connection is made (above).
+Not covered:
+
+- **One team's own broken destination alarms nobody.** A deleted or revoked Discord or Slack webhook, or a customer's webhook server that fails, ends in a dead letter (an error log line and the dashboard's count) and, on a permanent refusal, a `health#` record. No ops alarm is deliberate, but the team is not told either: nothing reads `health#`, so `GET /status` does not show the channel as broken.
+- **Alerts lost without a trace.** An engine restart during a notify script run writes no log line, and no synthetic alert is sent end to end to prove the whole path.
+- **AWS itself.** Everything above runs in the same account and region as the service.
+
+The dead-man code (`deadman.ts`) is not deployed: the engine sends no heartbeats, no entry is wired into the router and the sweep has no schedule. `engine-stalled` does its job from the status file the engine already writes, and treats missing data as a failure.
+
+## Still to do
+
+- Team status reading `health#` records, so customers see an unhealthy channel.
+- A dead-letter destination. Until then dead letters are error log lines, kept 30 days, plus the `DeliveryDeadLettered` metric.
+- **Egress controls** on the delivery Lambdas, the second layer under connect-time enforcement: no VPC route to private ranges or the instance metadata service, outbound 443 only. Until then, destination addresses are checked only when the connection is made (above).
 
 ## Webhook signatures
 

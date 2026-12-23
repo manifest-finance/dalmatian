@@ -285,7 +285,7 @@ resource "aws_cloudwatch_metric_alarm" "api_latency" {
 
 # Deliveries waiting longer than the router's backoff explains: the router is failing or throttled
 # for everyone, not one team's destination (whose retries are bounded by MAX_JOB_AGE_MS and end in
-# a dead letter, which raises nothing).
+# a dead letter; delivery-gave-up below says which of those alarm).
 resource "aws_cloudwatch_metric_alarm" "delivery_backlog" {
   alarm_name          = "${local.name}-delivery-backlog"
   alarm_description   = "A message has waited over 30 minutes in ${aws_sqs_queue.delivery.name}: alerts are reaching teams late. Check the router's errors, throttles and concurrency."
@@ -346,6 +346,45 @@ resource "aws_cloudwatch_log_metric_filter" "delivery_dead_lettered_all" {
     value         = "1"
     default_value = "0"
   }
+}
+
+# An alert given up on for a reason the team's own destination does not explain:
+# Discord or Slack never took it in 8 attempts or 6 hours, either refused the message itself (400), or the
+# channel's secret could not be decrypted. That is Discord or Slack being down, or our egress, payload or
+# KMS key, so it can be hitting every team. Left out on purpose: a revoked or deleted Discord or Slack
+# webhook (401, 403, 404, 410) and a customer's own webhook server failing, which are one team's
+# destination. The text comes from dispatch.ts's own "delivery dead-lettered" line, the only one with
+# type and error (LogDeadLetterQueue's has letter_id and last_error instead), so a letter counts once.
+# The status is spelled out per method, with a space before any wildcard, because error is text: "* 400*"
+# would also match a refusal whose provider code starts with 400 ("discord POST 401 code 40001").
+# test/alerts/give-up-filter.test.ts evaluates this pattern. A few 400s are the destination's own fault (a
+# Discord forum channel, a truncated Slack URL) and do alarm: the line cannot tell them from a bad payload.
+resource "aws_cloudwatch_log_metric_filter" "delivery_gave_up" {
+  name           = "${local.name}-delivery-gave-up"
+  log_group_name = "/aws/lambda/${module.router.function_name}"
+  pattern        = "{ $.msg = \"delivery dead-lettered\" && ($.type = \"discord\" || $.type = \"slack\" || $.error = \"channel secret*\") && ($.reason != \"rejected\" || $.error = \"discord POST 400\" || $.error = \"discord POST 400 *\" || $.error = \"discord PATCH 400\" || $.error = \"discord PATCH 400 *\" || $.error = \"slack 400\" || $.error = \"slack 400 *\") }"
+
+  metric_transformation {
+    name          = "DeliveryGaveUp"
+    namespace     = local.metric_namespace
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "delivery_gave_up" {
+  alarm_name          = "${local.name}-delivery-gave-up"
+  alarm_description   = "The router gave up on at least one alert, and the team's own destination does not explain it: Discord or Slack stayed unreachable or refused the message as malformed, or the channel's secret could not be decrypted. The alert was not delivered and other teams may be affected. Search the router's log for msg \"delivery dead-lettered\": the error, team and channel fields say why and whose. Then check Discord's or Slack's status page and the channel-secrets KMS key."
+  namespace           = local.metric_namespace
+  metric_name         = aws_cloudwatch_log_metric_filter.delivery_gave_up.metric_transformation[0].name
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
 }
 
 # --- ops-notify: the ops topic into #alerts ---
