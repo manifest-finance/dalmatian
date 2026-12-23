@@ -1,0 +1,226 @@
+[
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 400"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 400 code 50035"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 400 code 40001"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord PATCH 400"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord PATCH 400 code 50035"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "slack",
+      "reason": "rejected",
+      "error": "slack 400"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "slack",
+      "reason": "rejected",
+      "error": "slack 400 invalid_payload"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "exhausted",
+      "error": "discord POST 503"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "exhausted",
+      "error": "discord POST request failed (TimeoutError)"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "slack",
+      "reason": "expired",
+      "error": "delivery expired"
+    }
+  },
+  {
+    "alarms": true,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "webhook",
+      "reason": "exhausted",
+      "error": "channel secret could not be decrypted"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 401"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 401 code 40001"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 403 code 40005"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 403 code 400"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord PATCH 403 code 40001"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 404 code 10015"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "discord",
+      "reason": "rejected",
+      "error": "discord POST 405"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "slack",
+      "reason": "rejected",
+      "error": "slack 403 invalid_token"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "slack",
+      "reason": "rejected",
+      "error": "slack 404 no_service"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "webhook",
+      "reason": "rejected",
+      "error": "webhook 400"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "webhook",
+      "reason": "rejected",
+      "error": "webhook 401"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "type": "webhook",
+      "reason": "exhausted",
+      "error": "webhook 503"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery dead-lettered",
+      "letter_id": "a:ops",
+      "reason": "rejected",
+      "last_error": "discord POST 400"
+    }
+  },
+  {
+    "alarms": false,
+    "line": {
+      "msg": "delivery queued for retry",
+      "type": "discord",
+      "error": "discord POST 503"
+    }
+  }
+]

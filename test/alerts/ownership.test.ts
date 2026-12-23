@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import type { SQSEvent } from "aws-lambda";
 import { LEASE_MS } from "../../src/alerts/dispatch.js";
-import { MAX_JOB_AGE_MS, type DeliveryJob } from "../../src/alerts/retry.js";
+import { MAX_ATTEMPTS, MAX_JOB_AGE_MS, type DeliveryJob } from "../../src/alerts/retry.js";
 import { alertId } from "../../src/alerts/types.js";
 import type { Logger } from "../../src/log.js";
 import { newSigningKey, packWebhookSecret, signatureHeaders } from "../../src/secrets/webhook-secret.js";
@@ -327,6 +327,39 @@ describe("destination text never leaves the sink", () => {
       h.retry.sent.map((s) => s.job.last_error),
       ["slack 503"],
     );
+  });
+
+  // The delivery-gave-up alarm's metric filter (infra/alarms.tf) reads msg, type, reason and error from this line.
+  it("a dead letter's log line carries the fields the delivery-gave-up alarm matches", async () => {
+    const { logger, lines } = capture();
+    const h = await harness({ teams, logger });
+    h.http
+      .route(DISCORD_A, () => json(400, { code: 50035 }))
+      .route(SLACK_A, () => new Response("ok"))
+      .route(HOOK_A, () => new Response(null, { status: 403 }));
+    await h.router(sqsEvent(alert()));
+    const seen = lines
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((l) => l.msg === "delivery dead-lettered")
+      .map(({ type, reason, error }) => ({ type, reason, error }))
+      .sort((a, b) => String(a.type).localeCompare(String(b.type)));
+    assert.deepEqual(seen, [
+      { type: "discord", reason: "rejected", error: "discord POST 400 code 50035" },
+      { type: "webhook", reason: "rejected", error: "webhook 403" },
+    ]);
+  });
+
+  it("an undecryptable channel secret exhausts with the error the alarm matches", async () => {
+    const { logger, lines } = capture();
+    const h = await harness({ teams, logger });
+    h.teams.acme.channels.siem.secret = "not-a-ciphertext";
+    await h.router(sqsEvent(alert({ monitor: "hook" })));
+    for (let i = 1; i < MAX_ATTEMPTS; i++) await h.runRetries();
+    const line = lines
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .find((l) => l.msg === "delivery dead-lettered");
+    assert.equal(line?.reason, "exhausted");
+    assert.equal(line?.error, "channel secret could not be decrypted");
   });
 
   it("a malformed envelope is logged by its errors, size and hash, never its body", async () => {

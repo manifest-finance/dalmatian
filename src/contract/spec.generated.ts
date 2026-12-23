@@ -79,10 +79,10 @@ export const spec: any = {
         }
       ],
       "get": {
-        "description": "Every plan in the catalogue (lookout-api src/domain/plans.ts): its id, its monitor limit, whether it can be bought with POST /v1/teams/{team}/upgrade, and the price of a plan that can. The same for every caller: it names no team and shows no subscription, customer or Stripe identifier. Any bearer the API accepts may read it, a person in no team and a team token included. The price is read from the Stripe price the plan's lookup_key names; when the deployment cannot read it (no Stripe configuration, no active price for the plan, a price that is not a flat recurring amount, such as a tiered price or one with no recurring interval, or a failed Stripe call) the plan is still listed with a null price, and this route never fails for that reason. A null price does not make the plan unpurchasable in the listing, but POST /upgrade answers 503 while the deployment has no active price for it.",
+        "description": "Every plan in the catalogue: its id, its monitor limit, whether it can be bought with POST /v1/teams/{team}/upgrade, and the price of a plan that can. The same for every caller: it names no team and shows no subscription, customer or Stripe identifier. Any bearer the API accepts may read it, a person in no team and a team token included. The price is read from the Stripe price the plan's lookup_key names; when the deployment cannot read it (no Stripe configuration, no active price for the plan, a price that is not a flat recurring amount, such as a tiered price or one with no recurring interval, or a failed Stripe call) the plan is still listed with a null price, and this route never fails for that reason. A null price does not make the plan unpurchasable in the listing, but POST /upgrade answers 503 while the deployment has no active price for it.",
         "responses": {
           "200": {
-            "description": "The catalogue, in the order lookout-api lists it",
+            "description": "The catalogue, in the order the API lists it",
             "content": {
               "application/json": {
                 "schema": {
@@ -186,7 +186,7 @@ export const spec: any = {
       ],
       "post": {
         "security": [],
-        "description": "Opens an unclaimed team without a login. The response carries the team and a team token; no other call returns that token. The team must be claimed within 14 days (claim_by) or its monitors stop, and it is deleted after 30 days (delete_at). A team that has not applied a monitor 24 hours after it was opened, and is still unclaimed, is deleted then, which frees its place in the total cap; claim_by and delete_at do not show this. Limited per IP address per fixed window (3 sign-ups per UTC day unless configured) and to a total cap.",
+        "description": "Opens an unclaimed team without a login. The response carries the team and a team token; no other call returns that token. The team must be claimed within 14 days (claim_by) or its monitors stop, and it is deleted after 30 days (delete_at). A team that has not applied a monitor 24 hours after it was opened, and is still unclaimed, is deleted then, which frees its place in the total cap; claim_by and delete_at do not show this. The hosted service allows 3 sign-ups per IP address per UTC day and limits the open (unclaimed) teams in total; a self-hosted service can set both.",
         "responses": {
           "201": {
             "description": "Unclaimed team created",
@@ -1697,7 +1697,7 @@ export const spec: any = {
             }
           },
           "409": {
-            "description": "already_subscribed: the team's subscription is live (active, trialing or past_due). The Billing Portal cancels it, updates the card or shows invoices; it does not change plans (subscription updates are off). upgrade_in_progress: an attempt is reserving (60 seconds old or less) or processing, its link was paid while this request tried to replace it, or a concurrent request won the reservation twice. details names the attempt, with upgrade_id and state together, whenever there is one; the reservation-contention case names none.",
+            "description": "already_subscribed: the team's subscription is live (active, trialing or past_due). The Billing Portal cancels it, updates the card or shows invoices; it does not change plans. upgrade_in_progress: an attempt is reserving (60 seconds old or less) or processing, its link was paid while this request tried to replace it, or a concurrent request won the reservation twice. details names the attempt, with upgrade_id and state together, whenever there is one; the reservation-contention case names none.",
             "headers": {
               "Retry-After": {
                 "description": "Sent as 2 with upgrade_in_progress while the attempt is still reserving",
@@ -1842,7 +1842,7 @@ export const spec: any = {
             }
           },
           "500": {
-            "description": "internal, with the message \"internal error\", when the team has a Customer but the portal cannot be opened: the deployment has no Stripe configuration, the API could not establish exactly one active portal configuration marked lookout_portal=api (the account's default counts only when it carries the marker, and an unmarked configuration is never used), or a Stripe call failed. No portal URL is returned. A failed session-creation call may still have created a portal session in Stripe if its response was lost.",
+            "description": "internal, with the message \"internal error\", when the team has a Customer but the portal cannot be opened: the deployment has no Stripe configuration, the API could not establish exactly one active portal configuration marked for its use (an unmarked configuration is never used), or a Stripe call failed. No portal URL is returned. A failed session-creation call may still have created a portal session in Stripe if its response was lost.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3086,7 +3086,7 @@ export const spec: any = {
                     "$ref": "#/components/schemas/UpgradeState"
                   },
                   "reason": {
-                    "description": "rate_limited from sign-up, the limit that refused it: ip (the address's sign-ups for this window, 3 per UTC day unless configured, or the request has no source address) or cap (the total of unclaimed teams, or sign-up is closed)",
+                    "description": "rate_limited from sign-up, the limit that refused it: ip (the address's sign-ups for this window, 3 per UTC day on the hosted service, or the request has no source address) or cap (the total of open unclaimed teams, or sign-up is closed)",
                     "enum": [
                       "ip",
                       "cap"
