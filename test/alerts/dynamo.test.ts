@@ -45,13 +45,14 @@ const endpoint = process.env.DYNAMODB_ENDPOINT;
       await store.record("acme", a2);
       await store.record("acme", b1);
       await store.record("globex", a1);
-      const ids = async (o: { monitor?: string }) => (await store.list("acme", { limit: 100, ...o })).map((a) => a.id);
+      const now = Date.parse("2026-12-01T12:30:00Z");
+      const ids = async (o: { monitor?: string }) =>
+        (await store.list("acme", { limit: 100, now, ...o })).map((a) => a.id);
       assert.deepEqual(await ids({}), [b1.id, a2.id, a1.id]);
       assert.deepEqual(await ids({ monitor: "big-transfer" }), [a2.id, a1.id]);
-      const [read] = await store.list("acme", { monitor: "other", limit: 1 });
+      const [read] = await store.list("acme", { monitor: "other", limit: 1, now });
       const { log_index: _ignored, ...asApi } = b1;
       assert.deepEqual(read, asApi, "the API's Alert shape, log_index not returned");
-      const now = Date.parse("2026-12-01T12:30:00Z");
       const summary = await store.summary("acme", ["big-transfer", "other"], now);
       assert.deepEqual(summary.get("big-transfer"), { lastAlertAt: a2.at, alerts24h: 2 });
     });

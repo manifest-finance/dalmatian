@@ -14,7 +14,7 @@ import { startTestServer, USERS, type TestServer } from "../support/server.js";
 const PLANS = "/v1/plans";
 const UPGRADE = "/v1/teams/{team}/upgrade";
 const RETURN_URL = "https://lookout.test/billing/return";
-const PRO_PRICE = { amount: 2900, currency: "usd", interval: "month", interval_count: 1 };
+const PRO_PRICE = { amount: 9900, currency: "usd", interval: "month", interval_count: 1 };
 const PRO_KEY = "lookout_pro_monthly";
 
 describe("GET /v1/plans", () => {
@@ -131,7 +131,7 @@ describe("GET /v1/plans", () => {
   });
 
   const TIERED = { unit_amount: null, currency: "usd", recurring: { interval: "month", interval_count: 1 } }; // tiered or metered
-  const ONE_TIME = { unit_amount: 2900, currency: "usd", recurring: null };
+  const ONE_TIME = { unit_amount: 9900, currency: "usd", recurring: null };
 
   it("answers a null price for an active price that is not a flat recurring amount", async () => {
     for (const unsupported of [TIERED, ONE_TIME]) {
@@ -201,7 +201,7 @@ describe("GET /v1/plans", () => {
       assert.equal(lookups(), 1, "one Stripe call for two listings");
       setPrice({ unit_amount: 4900, currency: "usd", recurring: { interval: "month", interval_count: 1 } });
       clock += PRICE_CACHE_MS - 1;
-      assert.equal((await list()).body.plans[2].price.amount, 2900, "still the cached price");
+      assert.equal((await list()).body.plans[2].price.amount, 9900, "still the cached price");
       clock += 1;
       assert.equal((await list()).body.plans[2].price.amount, 4900);
       assert.equal(lookups(), 2);
@@ -215,7 +215,7 @@ describe("GET /v1/plans", () => {
       pastCache();
       stripe.prices.delete(PRO_KEY);
       assert.equal((await list()).body.plans[2].price, null);
-      setPrice({ unit_amount: 2900, currency: "usd", recurring: { interval: "month", interval_count: 1 } });
+      setPrice({ unit_amount: 9900, currency: "usd", recurring: { interval: "month", interval_count: 1 } });
       assert.equal((await list()).body.plans[2].price, null, "the missing price is kept until it ages out");
       pastCache();
       assert.deepEqual((await list()).body.plans[2].price, PRO_PRICE);
@@ -230,7 +230,7 @@ describe("GET /v1/plans", () => {
       assert.equal((await list()).headers.get("cache-control"), plansCacheControl(20));
       clock = clock - 39_999 + PRICE_CACHE_MS - 1; // the last millisecond of the server's TTL
       const last = await list();
-      assert.equal(last.body.plans[2].price.amount, 2900, "still the old price");
+      assert.equal(last.body.plans[2].price.amount, 9900, "still the old price");
       assert.equal(last.headers.get("cache-control"), plansCacheControl(0));
       clock += 1;
       const fresh = await list();
@@ -290,7 +290,7 @@ describe("GET /v1/plans", () => {
         elapsed += 50_000;
         wall -= 20_000; // 50 s have passed, but the wall clock says 30 s since the read
         const r = await list(USERS.dev.token, s);
-        assert.equal(r.body.plans[2].price.amount, 2900);
+        assert.equal(r.body.plans[2].price.amount, 9900);
         assert.equal(r.headers.get("cache-control"), plansCacheControl(10), "10 s left of 60, not 30");
         elapsed += 10_000;
         assert.equal((await list(USERS.dev.token, s)).body.plans[2].price.amount, 4900, "expired at 60 s elapsed");

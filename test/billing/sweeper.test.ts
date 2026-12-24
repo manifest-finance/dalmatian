@@ -5,6 +5,7 @@
 // over rows written straight into the memory store.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { PRICE_BUDGET_MS, PRICE_MISMATCH_MESSAGE } from "../../src/billing/catalogue.js";
 import { MAX_FAILED_REFUNDS, NEEDS_OPERATOR_MESSAGE } from "../../src/billing/cleanup.js";
 import { StripeError, StripeHttpClient, type StripeClient } from "../../src/billing/stripe.js";
 import {
@@ -12,12 +13,16 @@ import {
   OVERDUE_MESSAGE,
   OVERDUE_MS,
   MIN_START_MS,
+  PRICE_CHECK_FAILED_MESSAGE,
+  RESERVE_MS,
   sweeperConfig,
   sweeperFromEnv,
   type SweepResult,
 } from "../../src/billing/sweeper.js";
 import type { CleanupRow } from "../../src/domain/billing.js";
+import { paidPlan } from "../../src/domain/plans.js";
 import type { Logger } from "../../src/log.js";
+import { DynamoBillingStore } from "../../src/store/dynamo.js";
 import { MemoryStores } from "../../src/store/memory.js";
 import type { BillingStore } from "../../src/store/types.js";
 import {
@@ -37,13 +42,13 @@ const HOUR = 3600_000;
 
 type Line = { level: string; msg: string; fields: Record<string, unknown> };
 
-function sweeperOver(store: BillingStore, stripe: StripeClient, clock: { now: number }) {
+function sweeperOver(store: BillingStore, stripe: StripeClient, clock: { now: number }, checkPrices = false) {
   const logs: Line[] = [];
   const logger: Logger = {
     info: (msg, fields = {}) => logs.push({ level: "info", msg, fields }),
     error: (msg, fields = {}) => logs.push({ level: "error", msg, fields }),
   };
-  const sweep = createCleanupSweeper({ store, stripe, logger, now: () => clock.now });
+  const sweep = createCleanupSweeper({ store, stripe, checkPrices, logger, now: () => clock.now });
   return { sweep, logs, overdue: () => logs.filter((l) => l.msg === OVERDUE_MESSAGE) };
 }
 
@@ -55,6 +60,7 @@ const swept = (r: Partial<SweepResult>): SweepResult => ({
   deferred: 0,
   overdue: 0,
   needsOperator: 0,
+  pricesCompared: 0,
   ...r,
 });
 
@@ -464,7 +470,7 @@ describe("billing cleanup sweeper: the sweep's own rules", () => {
     left = MIN_START_MS;
     await assert.rejects(
       t.sweep(once),
-      /billing cleanup sweep: 1 row\(s\) failed: sweep cursor \(AccessDeniedException\)/,
+      /billing cleanup sweep: 1 step\(s\) failed: sweep cursor \(AccessDeniedException\)/,
     );
     assert.ok(t.logs.some((l) => l.msg === "billing cleanup sweep: cursor not saved" && l.fields.after === "sub_a"));
   });
@@ -505,6 +511,119 @@ describe("billing cleanup sweeper: the sweep's own rules", () => {
     }
   });
 
+  describe("the plans' prices", () => {
+    const pro = paidPlan("pro")!;
+    const inStripe = (p: { amount: number; currency: string; interval: string; interval_count: number }) => ({
+      id: "price_x",
+      unit_amount: p.amount,
+      currency: p.currency,
+      recurring: { interval: p.interval, interval_count: p.interval_count },
+    });
+    function prices() {
+      const stripe = new FakeStripe();
+      stripe.prices.set(pro.lookupKey, inStripe(pro.price));
+      const store = new MemoryStores().billing;
+      const clock = { now: T0 };
+      const s = sweeperOver(store, stripe, clock, true);
+      return { stripe, store, clock, ...s, errors: () => s.logs.filter((l) => l.level === "error") };
+    }
+
+    it("says nothing while Stripe charges what GET /plans states", async () => {
+      const t = prices();
+      assert.deepEqual(await t.sweep(), swept({ pricesCompared: 1 }));
+      assert.equal(t.stripe.count("priceForLookupKey"), 1);
+      assert.deepEqual(t.errors(), []);
+    });
+
+    it("logs the alarmed line on every sweep while Stripe has another price, or none", async () => {
+      const t = prices();
+      t.stripe.prices.set(pro.lookupKey, inStripe({ ...pro.price, amount: 14900 }));
+      await t.sweep();
+      t.stripe.prices.delete(pro.lookupKey);
+      await t.sweep();
+      assert.deepEqual(
+        t.errors().map((l) => [l.msg, l.fields.plan, l.fields.stated, (l.fields.stripe as any)?.unit_amount ?? null]),
+        [
+          [PRICE_MISMATCH_MESSAGE, "pro", pro.price, 14900],
+          [PRICE_MISMATCH_MESSAGE, "pro", pro.price, null],
+        ],
+      );
+    });
+
+    const throttled = Object.assign(new Error("Rate exceeded"), { name: "ThrottlingException" });
+    const failures: [string, (t: ReturnType<typeof prices>) => void, string][] = [
+      ["a lost answer", (t) => t.stripe.loseResponse("priceForLookupKey"), "StripeError 0"],
+      ["a refusal", (t) => t.stripe.refuse("priceForLookupKey"), "StripeError 400"],
+      [
+        "a key SSM does not give",
+        (t) => (t.stripe.priceForLookupKey = () => Promise.reject(throttled)),
+        "ThrottlingException",
+      ],
+    ];
+    for (const [why, arrangeFailure, kind] of failures) {
+      it(`refunds, cancels and succeeds whatever the price check does: ${why}`, async () => {
+        const t = prices();
+        t.store.cleanups.set("sub_dup", row("sub_dup", T0));
+        t.stripe.addSubscription({ id: "sub_dup", status: "active", team: "acme" });
+        arrangeFailure(t);
+        assert.deepEqual(await t.sweep(), swept({ open: 1, done: 1 }));
+        assert.equal(t.store.cleanups.get("sub_dup")!.state, "done");
+        assert.equal(t.stripe.count("cancelSubscription"), 1);
+        assert.equal(t.stripe.count("createRefund"), 1);
+        assert.deepEqual(t.errors(), [
+          { level: "error", msg: PRICE_CHECK_FAILED_MESSAGE, fields: { plan: "pro", kind } },
+        ]);
+        assert.equal(t.logs.at(-1)!.msg, "billing cleanup sweep", "the summary is still logged");
+      });
+    }
+
+    it("asks for prices only after the rows, and gives up on a slow answer within its budget", async () => {
+      const t = prices();
+      t.store.cleanups.set("sub_dup", row("sub_dup", T0));
+      t.stripe.addSubscription({ id: "sub_dup", status: "active", team: "acme" });
+      t.stripe.clock = () => t.clock.now;
+      t.stripe.advance = (ms) => void (t.clock.now += ms);
+      t.stripe.delays.set("priceForLookupKey", 10 * PRICE_BUDGET_MS);
+      assert.deepEqual(await t.sweep(), swept({ open: 1, done: 1 }));
+      assert.equal(t.stripe.calls.at(-1)!.method, "priceForLookupKey");
+      assert.equal(t.clock.now, T0 + PRICE_BUDGET_MS);
+      assert.ok(PRICE_BUDGET_MS < RESERVE_MS, "what the rows leave over is enough");
+    });
+
+    it("asks Stripe from the deployed wiring only where billing is on", async () => {
+      const proto = DynamoBillingStore.prototype;
+      const { openCleanups, sweepCursor } = proto;
+      proto.openCleanups = async () => [];
+      proto.sweepCursor = async () => null;
+      try {
+        const env = { LOOKOUT_TEAMS_TABLE: "t", LOOKOUT_STRIPE_API_KEY_PARAMETER: "/k" };
+        const noKey = async () => {
+          throw new Error("no key here");
+        };
+        let reads = 0;
+        const counted = () => (reads++, noKey());
+        await sweeperFromEnv(env, counted)();
+        assert.equal(reads, 0);
+        const billing = { ...env, LOOKOUT_BILLING_RETURN_URL: "https://api.example/billing/return" };
+        await sweeperFromEnv(billing, counted)();
+        assert.equal(reads, 1);
+      } finally {
+        Object.assign(proto, { openCleanups, sweepCursor });
+      }
+    });
+
+    it("logs the two msgs the deployed metric filters select", () => {
+      const tf = readFileSync("infra/billing.tf", "utf8");
+      const filter = /"aws_cloudwatch_log_metric_filter" "billing_price_mismatch" \{[\s\S]*?pattern\s*=\s*(.*)\n/.exec(
+        tf,
+      );
+      assert.deepEqual(
+        [...(filter?.[1] ?? "").matchAll(/\$\.msg = \\"([^"\\]+)\\"/g)].map((m) => m[1]),
+        [PRICE_MISMATCH_MESSAGE, PRICE_CHECK_FAILED_MESSAGE],
+      );
+    });
+  });
+
   it("fails the invocation after trying every row when a failure is not one a retry would cure", async () => {
     const t = arrange();
     const stripe = new Proxy(t.stripe, {
@@ -519,7 +638,7 @@ describe("billing cleanup sweeper: the sweep's own rules", () => {
       },
     });
     const s = sweeperOver(t.stores.billing, stripe, t.clock);
-    await assert.rejects(s.sweep(), /billing cleanup sweep: 1 row\(s\) failed: sub_old \(StripeError 401\)/);
+    await assert.rejects(s.sweep(), /billing cleanup sweep: 1 step\(s\) failed: sub_old \(StripeError 401\)/);
     // The other row was still resumed, the overdue one still alarmed, and the summary still logged.
     assert.equal(t.stores.billing.cleanups.get("sub_new")!.state, "done");
     assert.equal(s.overdue().length, 1);
@@ -556,7 +675,7 @@ describe("billing cleanup sweeper: the sweep's own rules", () => {
       },
     });
     const s = sweeperOver(t.stores.billing, stripe, t.clock);
-    await assert.rejects(s.sweep(), /2 row\(s\) failed: sub_new \(Error\), sub_old \(Error\)/);
+    await assert.rejects(s.sweep(), /2 step\(s\) failed: sub_new \(Error\), sub_old \(Error\)/);
     assert.equal(t.stores.billing.cleanups.get("sub_new")!.failures, 1);
   });
 
@@ -573,7 +692,12 @@ describe("billing cleanup sweeper: the sweep's own rules", () => {
       table: "lookout-staging-teams",
       apiKeyParameter: "/lookout-staging/api/stripe-api-key",
       mode: null,
+      checkPrices: false,
     });
+    assert.equal(
+      sweeperConfig({ ...env, LOOKOUT_BILLING_RETURN_URL: "https://api.example/billing/return" }).checkPrices,
+      true,
+    );
     assert.equal(sweeperConfig({ ...env, LOOKOUT_STRIPE_MODE: "live" }).mode, "live");
     assert.throws(() => sweeperConfig({ ...env, LOOKOUT_STRIPE_MODE: "prod" }), /LOOKOUT_STRIPE_MODE/);
     let reads = 0;

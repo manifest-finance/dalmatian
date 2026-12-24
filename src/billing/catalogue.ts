@@ -5,17 +5,12 @@
 // start (503) if anyone tries.
 //
 // The answer is the same for every caller and names no team, customer, subscription or Stripe identifier.
-import { PLANS, type PaidPlan } from "../domain/plans.js";
-import { warn, type Logger } from "../log.js";
+import { PLANS, type PaidPlan, type PlanPrice } from "../domain/plans.js";
+import type { Logger } from "../log.js";
 import { StripeError, type StripeClient, type StripePrice } from "./stripe.js";
 
 /** The contract's Price schema. */
-export interface PriceView {
-  amount: number;
-  currency: string;
-  interval: "day" | "week" | "month" | "year";
-  interval_count: number;
-}
+export type PriceView = PlanPrice;
 
 /** The contract's CataloguePlan schema. */
 export interface CataloguePlanView {
@@ -54,6 +49,15 @@ interface Read {
   at: number | null;
 }
 
+/** The log line infra/billing.tf's metric filters count. Changing it changes the alarm. */
+export const PRICE_MISMATCH_MESSAGE = "plan price in Stripe is not the one GET /plans states";
+
+const samePrice = (a: PriceView, b: PriceView) =>
+  a.amount === b.amount &&
+  a.currency === b.currency &&
+  a.interval === b.interval &&
+  a.interval_count === b.interval_count;
+
 const INTERVALS = new Set(["day", "week", "month", "year"]);
 
 /**
@@ -73,6 +77,36 @@ export function flatPrice(p: StripePrice): PriceView | null {
     interval: r.interval as PriceView["interval"],
     interval_count: r.interval_count,
   };
+}
+
+/**
+ * The price Stripe holds for a plan, as flatPrice gives it. The public GET /plans states plan.price and never asks
+ * Stripe, so every caller that reads the price passes it through here: a price that is another one, missing, or not a
+ * flat recurring amount is logged as an error, and an alarm fires on that line. A failing logger does not fail an
+ * upgrade.
+ */
+export function checkedPrice(
+  logger: Logger,
+  plan: PaidPlan,
+  found: StripePrice | null,
+  fields: Record<string, unknown> = {},
+): PriceView | null {
+  const price = found ? flatPrice(found) : null;
+  if (!price || !samePrice(price, plan.price)) {
+    try {
+      logger.error(PRICE_MISMATCH_MESSAGE, {
+        ...fields,
+        plan: plan.id,
+        lookup_key: plan.lookupKey,
+        stated: plan.price,
+        // null: Stripe has no active price under the lookup key, so nobody can buy the plan.
+        stripe: found && { unit_amount: found.unit_amount, currency: found.currency, recurring: found.recurring },
+      });
+    } catch {
+      // The caller goes on with Stripe's price either way.
+    }
+  }
+  return price;
 }
 
 export interface CatalogueDeps {
@@ -152,9 +186,7 @@ export class Catalogue {
       });
       return { price: null, at: null };
     }
-    const price = found ? flatPrice(found) : null;
-    if (!found) this.deps.logger.error("no Stripe price for plan", { plan: plan.id, lookupKey: plan.lookupKey });
-    else if (!price) warn(this.deps.logger, "plan price is not a flat recurring amount", { plan: plan.id });
+    const price = checkedPrice(this.deps.logger, plan, found);
     // Stamped when Stripe answered, so the freshness the client is given counts the time the call took.
     const read = { price, at: this.deps.elapsed() };
     this.cache.set(plan.lookupKey, read);

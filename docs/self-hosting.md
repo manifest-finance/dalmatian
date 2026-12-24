@@ -175,7 +175,8 @@ Create two **restricted** keys in the Stripe Dashboard, never the account's secr
 
 Then:
 
-1. Set your plans in `stripe_plans` and add the environment to `stripe_environments` in
+1. Set your plans in `stripe_plans`, and the same limits and prices in `src/domain/plans.ts`, which the API enforces and
+   shows at `/plans`. Add the environment to `stripe_environments` in
    `infra/account/terraform.tfvars`. The product image is `docs/assets/dalmatian-icon-512.png`; replace it with
    your own.
 2. Apply the account root with the OpenTofu key in the ephemeral variable `stripe_api_keys`, for example
@@ -235,6 +236,24 @@ endpoint that keeps failing.
    in the Stripe Dashboard (up to 15 days after it was created), or
    `stripe events resend <event_id> --webhook-endpoint=<endpoint_id>` (up to 30 days). In live mode, add `--live`.
 
+### A price that differs from Stripe
+
+`GET /plans` shows everyone the price in `src/domain/plans.ts` and never asks Stripe. The alarm
+`lookout-<env>-billing-price-mismatch` means that in two of the last three hours Stripe charged another price, had no active
+price for the plan, or could not be asked. The billing sweeper compares the two every hour, and the API does too when
+it lists the plans for a signed-in caller or starts an upgrade. Checkout keeps working and shows the person Stripe's
+price before they pay, and the sweeper's refunds and cancels do not depend on the comparison. `pricesCompared` in the
+sweeper's `billing cleanup sweep` log line says how many plans that run compared.
+
+Look in `/aws/lambda/lookout-<env>-billing-sweeper` and `/aws/lambda/lookout-<env>-api` for the line's `msg`:
+
+- `plan price in Stripe is not the one GET /plans states`: `stated` is ours and `stripe` is Stripe's, or `null` when there is no
+  active price, and then nobody can upgrade. Correct the wrong one: `src/domain/plans.ts` and a deploy, or
+  `stripe_plans` and an apply of `infra/account`. During a price change the alarm is expected until both are done.
+- `plan price check failed`: the sweeper could not read the price. `kind` says why: `StripeError 401` or `403` is the
+  key or its permissions, `StripeError 0`, `429` or `5xx` is Stripe or the network, and another name comes from reading
+  the key from SSM.
+
 ### Duplicate cleanup
 
 When a second paid subscription reaches a team that already has one, the service cancels it and refunds its first
@@ -252,3 +271,100 @@ payment. The webhook does this, and an hourly sweeper retries what is left open.
 A refund you make by hand must carry the metadata `cleanup` = the subscription's id, or the sweeper does not count
 it and refunds again. The exception is `needs-operator`: create no refund with that metadata there. Never edit a
 cleanup row in DynamoDB.
+
+## A monitor left out of the rules
+
+Two alarms watch for a stored monitor that is not in the rules the engine runs, so it sends no alerts. All other monitors
+keep running.
+
+- **`lookout-<env>-monitors-excluded`**: the compiler cannot use the monitor. Apply refuses such a monitor, so this is a
+  fault in the service, not something a customer did. Act on it at once: a release can affect many customers.
+- **`lookout-<env>-monitors-engine-rejected`**: apply accepted the monitor and the engine then refused it, because the
+  engine checks more than apply does. Only that monitor is affected, and the alarm stays on until its team changes it. If
+  several appear at once, or right after a release, treat it as a fault in the service.
+
+An alarm goes on when its metric (`MonitorsExcluded` or `MonitorsEngineRejected`) was above 0 at some point in each of three
+5-minute periods in a row. Both count monitors, and a team left out whole counts as one. The normal value is 0. Paused
+monitors and unclaimed teams stopped after 14 days are not counted, and nothing is left out for being over a plan's limit.
+
+**Find it.** The log line holds monitor names and conditions, which are customer content. Do not open the log stream or
+search it with `aws logs tail` or `filter-log-events`, which print whole lines. Run this in CloudWatch Logs Insights on
+`/aws/lambda/lookout-<env>-compiler`, and do not expand the result row:
+
+```text
+fields @timestamp, version, errors.0.team, errors.0.index, errors.0.code, errors.1.team, errors.1.index, errors.1.code
+| filter msg = "monitors left out of the snapshot"
+| sort @timestamp desc
+| limit 1
+```
+
+The line is written when rules are published, not every minute, so start the time range before the alarm began. The newest
+line has the current list; add `errors.2` and so on for more. Logs Insights reads only about the first 39 entries of a line.
+
+- `index` is the monitor's place in the team's list, counted from 0. It is empty when the whole team is left out.
+- One monitor can have several entries, one for each error.
+- The compiler's own errors come first, then `engine_rejected`. `unclaimed_expired` comes last and is normal: ignore it.
+- A paused monitor can be listed although it is not counted. The team's `status` shows it as `paused`.
+- If `monitors-excluded` is on and no line was written around the time it began, look for a damaged team record with the
+  command in [Repairing a damaged team record](#repairing-a-damaged-team-record). A team that had no monitor in the rules
+  gets no line, because nothing is published when its record is damaged.
+
+**Fix it.** The code says who has to act:
+
+| Code               | Alarm             | Meaning                                                                       | Fix                                                                                                                 |
+| ------------------ | ----------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `engine_rejected`  | `engine-rejected` | The engine refuses a condition that apply accepted                            | The team changes the monitor. It is also tried again when the engine's version changes                              |
+| `invalid_team`     | `excluded`        | The team's stored record is damaged, so none of its monitors run              | [Repair the record](#repairing-a-damaged-team-record)                                                               |
+| `invalid_function` | `excluded`        | Usually a clash with another monitor's function declarations on that contract | The team uses the parameter names already in use there, or watches fewer functions                                  |
+| Any other          | `excluded`        | The compiler refuses what an earlier version accepted                         | Roll the release back or correct the compiler. If the new check is right, the team corrects the monitor and applies |
+
+Tell the team which monitor it is by its place in the list. Its own `status` shows the monitor as `not_running` with the
+reason, so you do not need to read or send its content. Do not edit monitors in DynamoDB: apply updates other records with
+them. The one exception is the repair below.
+
+**Check it.** The metric returns to 0 on the dashboard, and the alarm clears after one 5-minute period of zeros. An alarm
+also clears when the compiler reports nothing for a while, so check that `lookout-<env>-compiler-errors` is not on. While
+an alarm is on, another monitor left out for the same cause sends no new notification: look at the number too.
+
+### Repairing a damaged team record
+
+A new apply cannot repair the record: it never writes `slug` or `id`, and the API fails for a team whose `monitors` it
+cannot read. The repair is a write to the live table, so an administrator does it. Monitors are customer content: do not
+print them unless a step needs it, do not paste them into a ticket or chat, and delete any file you saved them in when you
+are done.
+
+1. Find out what wrote the record, and stop it first.
+2. Find the record. The log's `errors.0.team` is the stored `slug`, which is no help if that is what is damaged. This lists
+   the key of every damaged record and no monitors:
+
+   ```sh
+   aws dynamodb scan --table-name lookout-<env>-teams --output json \
+     --filter-expression 'sk = :team' --expression-attribute-values '{":team":{"S":"TEAM"}}' \
+     --projection-expression 'pk, slug, id, monitors' |
+     jq -r '.Items[]
+       | [ (if .pk.S != "TEAM#" + (.slug.S // "") then "slug" else empty end),
+           (if (.id.S // "") | test("^[A-Za-z0-9_-]*$") then empty else "id" end),
+           (if .monitors == null or (.monitors.S // "" | try (fromjson | type) catch "") == "array"
+            then empty else "monitors" end) ] as $damaged
+       | select($damaged != []) | "\(.pk.S): \($damaged | join(", "))"'
+   ```
+
+3. Read `revision` from that item (`sk` = `TEAM`), and nothing else. Make every write below conditional on it being
+   unchanged, and write only the damaged attribute.
+4. **`slug`** needs no backup: it is the part of `pk` after `TEAM#`. **`id`** needs none either: the service never writes it,
+   so remove it, unless you added your own.
+5. **`monitors`** has to come from a backup. Restore the table to a new one with point-in-time recovery, to a moment before
+   the damage. Read only `revision` and `monitors` of the same item there: the whole item also holds the team's name and
+   its encrypted channel secrets.
+   - **Same revision as the live item:** copy `monitors` to the live item.
+   - **Lower revision:** something wrote the record in between. If that was an apply before the damage, restore to a moment
+     after the apply and compare again.
+   - **No restore point has the live revision with readable monitors:** stop. This happens when the damaging write also
+     raised the revision, or when the damage is older than point-in-time recovery reaches (35 days at most).
+6. Check that the metric returns to 0, then delete the restored table. It holds every customer's data.
+
+Never copy `monitors` across revisions, and do not write a guess: other records, such as the shared function declarations,
+were written to match the lost list. If you had to stop, leave the live record as it is and tell the team that none of its
+monitors are running. Work out by hand, with the team, which monitors it had; its own monitor files are the best source. How
+to write them back then has to be planned for that case, together with the records that must match. There is no ready
+procedure for it.

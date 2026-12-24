@@ -1,6 +1,6 @@
 // Table definitions for the DynamoDB stores, as CreateTable inputs. The tests
 // create them in DynamoDB Local; the OpenTofu module that deploys the tables
-// must match these (keys, indexes, and TTL on plans.expires_at and teams.ttl).
+// must match these (keys, indexes, and TTL on plans.expires_at, teams.ttl and alerts.expires_at).
 import {
   CreateTableCommand,
   DescribeTimeToLiveCommand,
@@ -68,13 +68,14 @@ export function tableDefinitions(t: DynamoTables): CreateTableCommandInput[] {
   ];
 }
 
-/** TTL attribute per table: plans expire by expires_at, billing attempt rows in teams by ttl. */
+/** TTL attribute per table: plans and alerts expire by expires_at, billing attempt rows in teams by ttl. */
 export const tableTtl = (t: DynamoTables): [table: string, attribute: string][] => [
   [t.plans, "expires_at"],
   [t.teams, "ttl"],
+  [t.alerts, "expires_at"],
 ];
 
-/** Creates the three tables and enables TTL on plans and teams. For tests and local development. */
+/** Creates the three tables and enables TTL on each. For tests and local development. */
 export async function createTables(client: DynamoDBClient, t: DynamoTables): Promise<void> {
   for (const def of tableDefinitions(t)) await client.send(new CreateTableCommand(def));
   for (const [table, attribute] of tableTtl(t)) {

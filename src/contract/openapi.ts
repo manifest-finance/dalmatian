@@ -10,14 +10,17 @@ ajv.addSchema({ $id: ID, ...spec });
 
 export { spec };
 
-export function documentedOperations(): { method: string; path: string; statuses: number[] }[] {
-  return Object.entries<any>(spec.paths).flatMap(([path, ops]) =>
+export function documentedOperations(
+  paths: object = spec.paths,
+): { method: string; path: string; summary: string; statuses: number[] }[] {
+  return Object.entries<any>(paths).flatMap(([path, ops]) =>
     // A path item's `parameters` apply to its operations; it is not an operation itself.
     Object.entries<any>(ops)
       .filter(([key]) => key !== "parameters")
       .map(([method, op]) => ({
         method: method.toUpperCase(),
         path,
+        summary: op.summary,
         statuses: Object.keys(op.responses).map(Number),
       })),
   );

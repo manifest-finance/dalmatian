@@ -5,8 +5,54 @@ info:
 security:
   - bearer: []
 paths:
+  # Public reads: these three and the metadata after them. They need no token, answer everyone alike, and answer
+  # HEAD, and OPTIONS with 204, for a browser on any site (CORS). No other operation here sends a CORS header; src/public.ts has the full rule.
+  /:
+    get:
+      operationId: getIndex
+      summary: List what this API offers
+      security: []
+      description: >-
+        What this API offers. The links name the documentation, this OpenAPI description, the plans and where to sign in.
+        The MCP links are present only when the deployment serves MCP, the sign-up link only when sign-up is open, and
+        the upgrade link only when it takes new upgrades. The routes are every operation of this OpenAPI description, on
+        every deployment.
+      responses:
+        "200":
+          description: The index
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiIndex" }
+  /openapi.json:
+    get:
+      operationId: getOpenApi
+      summary: Get this OpenAPI description
+      security: []
+      description: This OpenAPI description, with the deployment's own address in servers.
+      responses:
+        "200":
+          description: The OpenAPI 3.1 document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OpenApiDocument" }
+  /plans:
+    get:
+      operationId: listPublicPlans
+      summary: List plans, prices and how to upgrade, without a token
+      security: []
+      description: >-
+        The plans with their prices and limits, and how an agent starts an upgrade. Needs no token and never calls
+        Stripe. GET /v1/plans, which needs a token, reads the price from Stripe; that is the price a checkout charges.
+      responses:
+        "200":
+          description: The plans, in the order of GET /v1/plans
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicPlans" }
   /.well-known/oauth-authorization-server:
     get:
+      operationId: getSignInMetadata
+      summary: Get the sign-in metadata
       security: []
       responses:
         "200":
@@ -20,6 +66,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: getMe
+      summary: Get the caller and their teams
       responses:
         "200":
           description: The caller and their teams
@@ -38,6 +86,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listPlans
+      summary: List plans with the prices Stripe charges
       description: >-
         Every plan in the catalogue: its id, its monitor limit, whether it can be
         bought with POST /v1/teams/{team}/upgrade, and the price of a plan that can. The same for every caller: it
@@ -65,6 +115,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: createTeam
+      summary: Create a team
       description: >-
         Creates a team. The caller becomes its owner, and the team starts on the personal
         plan's limit. A person's bearer only. A person may have created at most 10 teams that still exist.
@@ -100,6 +152,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: signUp
+      summary: Open an unclaimed account without a sign-in
       security: []
       description: >-
         Opens an unclaimed team without a login. The response carries the team and a team token; no other call
@@ -126,6 +180,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: claimTeam
+      summary: Claim an unclaimed account
       description: >-
         Claims an unclaimed team for the caller, a person. The team becomes theirs on the personal plan. The team
         token in the body stays valid after the claim; the owner can revoke it like any token. Every refusal other
@@ -174,6 +230,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     patch:
+      operationId: updateTeam
+      summary: Rename a team
       description: Renames the team; the slug does not change. Owners only, with a person's bearer.
       requestBody:
         required: true
@@ -207,6 +265,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     delete:
+      operationId: deleteTeam
+      summary: Delete a team
       description: >-
         Deletes the team, its members, invites, channels and tokens. Refused while the team has any monitor, a live
         subscription or an upgrade in progress: prune the monitors, cancel through the billing portal, or let the
@@ -247,6 +307,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listMembers
+      summary: "List a team's members"
       description: >-
         The team's people and organizations, ordered by principal. Team tokens are listed under /tokens, not here.
         Any member, team tokens included. Organization members are added by operators and can be removed here.
@@ -274,6 +336,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     patch:
+      operationId: updateMember
+      summary: "Change a member's role"
       description: >-
         Changes a member's role. A team always keeps at least one person as owner; an organization member's role
         does not count. Owners only, with a person's bearer.
@@ -309,6 +373,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     delete:
+      operationId: removeMember
+      summary: Remove a member
       description: >-
         Removes a member, a person or an organization. An owner may remove anyone; any person may remove
         themselves, which is leaving the team. A team always keeps at least one person as owner. A person's bearer
@@ -343,6 +409,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listInvites
+      summary: "List a team's open invites"
       description: The team's invites that are neither redeemed, revoked nor expired, never their codes. Owners only, with a person's bearer.
       responses:
         "200":
@@ -371,6 +439,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     post:
+      operationId: createInvite
+      summary: Invite a person to a team
       description: >-
         Creates a one-time invite. The code is returned once; whoever redeems it with POST /v1/invites/accept joins
         the team with the invite's role. It expires after 7 days. A team holds at most 50 open invites. Owners
@@ -414,6 +484,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     delete:
+      operationId: revokeInvite
+      summary: Revoke an invite
       description: Revokes an open invite; its code stops working. Owners only, with a person's bearer.
       responses:
         "204":
@@ -444,6 +516,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: acceptInvite
+      summary: Accept an invite
       description: >-
         Redeems an invite code: the caller joins its team with the invite's role and label, and the code stops
         working. A caller who is already a member gets the team back, and the code stays open. The code goes in the
@@ -480,6 +554,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: getMonitorSchema
+      summary: Get the monitor schema
       responses:
         "200":
           description: Supported networks, severities, channel types and check parameters
@@ -498,6 +574,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listChannels
+      summary: "List a team's channels"
       responses:
         "200":
           description: Channels of the team
@@ -515,6 +593,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     post:
+      operationId: createChannel
+      summary: Add a channel
       requestBody:
         required: true
         content:
@@ -551,6 +631,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     delete:
+      operationId: deleteChannel
+      summary: Delete a channel
       responses:
         "204":
           description: Channel deleted
@@ -576,6 +658,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listTokens
+      summary: "List a team's tokens"
       description: The team's unrevoked tokens, never their secrets. A person's bearer only; a team token is refused.
       responses:
         "200":
@@ -599,6 +683,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     post:
+      operationId: createToken
+      summary: Create a team token
       description: Issues a team-scoped bearer token for an agent or CI job. The value is returned once. A person's bearer only.
       requestBody:
         required: true
@@ -639,6 +725,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     delete:
+      operationId: revokeToken
+      summary: Revoke a team token
       description: Revokes the token; the next request that presents it is refused. A person's bearer only.
       responses:
         "204":
@@ -665,6 +753,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listMonitors
+      summary: "List a team's monitors"
       responses:
         "200":
           description: Monitors and the team revision
@@ -682,6 +772,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     put:
+      operationId: applyMonitors
+      summary: Apply a set of monitors
       parameters:
         - { name: If-Match, in: header, required: true, schema: { type: string } }
       requestBody:
@@ -750,6 +842,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: planMonitors
+      summary: Preview what an apply would change
       requestBody:
         required: true
         content:
@@ -788,6 +882,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: getStatus
+      summary: "Get the status of a team's monitors"
       responses:
         "200":
           description: Monitor states and recent alert counts
@@ -811,6 +907,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     get:
+      operationId: listAlerts
+      summary: "List a team's alerts"
       parameters:
         - { name: monitor, in: query, required: false, schema: { type: string } }
         - { name: since, in: query, required: false, schema: { type: string, pattern: "^[0-9]+[hd]$" } }
@@ -844,6 +942,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: startUpgrade
+      summary: Start an upgrade to a paid plan
       description: >-
         Starts a paid-plan upgrade and returns a Stripe-hosted Checkout URL for a person to open and pay. Any member
         identity may start one, team tokens included, because only a person on Stripe's page can pay. Asking again
@@ -907,6 +1007,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     get:
+      operationId: getUpgrade
+      summary: "Get the state of a team's upgrade"
       description: >-
         The team's current upgrade attempt, the team's current plan and limit, and its subscription's billing
         state. A pending attempt past its expires_at is resolved from Stripe, never from the clock alone, so a paid
@@ -938,6 +1040,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: openBillingPortal
+      summary: Open the Billing Portal
       description: >-
         Returns a Stripe Customer Portal URL for the team's Stripe Customer, where a person cancels the
         subscription, updates the card or views invoices; plan changes are not offered. Owners only,
@@ -988,6 +1092,8 @@ paths:
       - $ref: "#/components/parameters/dalmatianCommand"
       - $ref: "#/components/parameters/dalmatianSkill"
     post:
+      operationId: sendFeedback
+      summary: Send feedback
       description: >-
         Sends feedback, a bug report or a feature request to the people who build Dalmatian, or records a gap:
         something a person asked for that Dalmatian cannot do, sent by their agent without a confirmation. Any member
@@ -1039,6 +1145,8 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
   /webhooks/stripe:
     post:
+      operationId: receiveStripeEvent
+      summary: Receive a Stripe event
       security: []
       description: >-
         Stripe's webhook endpoint, called by Stripe and never by the CLI. Authenticated by the Stripe-Signature
@@ -1108,6 +1216,103 @@ components:
       description: "The agent skill that ran the command, from the CLI's `DALMATIAN_SKILL` environment variable: `dalmatian-monitor`. Absent when a person runs the CLI directly."
       schema: { type: string, maxLength: 64, examples: ["dalmatian-monitor"] }
   schemas:
+    ApiIndex:
+      type: object
+      required: [name, description, links, routes]
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        description: { type: string }
+        links:
+          type: object
+          required: [openapi, plans, authorization, source]
+          description: What the API offers, by name
+          additionalProperties:
+            type: object
+            required: [url, description]
+            additionalProperties: false
+            properties:
+              url: { type: string, description: "An absolute URL; one with {team} takes a team slug there" }
+              description: { type: string }
+        routes:
+          type: array
+          minItems: 1
+          description: Every operation of this OpenAPI description, in its order
+          items:
+            type: object
+            required: [method, path, summary]
+            additionalProperties: false
+            properties:
+              method: { type: string, examples: [GET] }
+              path: { type: string, description: "As in this description, such as /v1/teams/{team}/monitors" }
+              summary: { type: string }
+    OpenApiDocument:
+      type: object
+      required: [openapi, info, servers, paths, components]
+      properties:
+        openapi: { type: string }
+        info: { type: object }
+        servers:
+          type: array
+          minItems: 1
+          items: { type: object, required: [url], properties: { url: { type: string } } }
+        paths: { type: object }
+        components: { type: object }
+    PublicPlans:
+      type: object
+      required: [networks, plans, upgrade]
+      additionalProperties: false
+      properties:
+        networks:
+          type: array
+          items: { type: string }
+          description: The chains this deployment watches, the same on every plan, such as ethereum_mainnet
+        plans: { type: array, items: { $ref: "#/components/schemas/PublicPlan" } }
+        upgrade: { $ref: "#/components/schemas/PublicUpgrade" }
+    PublicPlan:
+      type: object
+      required: [plan, name, description, limits, price]
+      additionalProperties: false
+      properties:
+        plan: { type: string, description: "The plan id, as in GET /v1/plans" }
+        name: { type: string }
+        description: { type: string }
+        limits:
+          type: object
+          required: [monitors]
+          additionalProperties: false
+          properties:
+            monitors: { type: [integer, "null"], minimum: 0, description: "Monitors a team can hold; null is unlimited" }
+        price:
+          description: Null for a paid plan on a deployment that does not sell plans
+          oneOf:
+            - $ref: "#/components/schemas/PublicPrice"
+            - type: "null"
+    PublicPrice:
+      type: object
+      required: [amount, currency, interval, interval_count, display]
+      additionalProperties: false
+      properties:
+        amount: { type: integer, minimum: 0, description: "In the currency's smallest unit: 9900 with currency usd is 99.00 USD" }
+        currency: { type: string, pattern: "^[a-z]{3}$", description: ISO 4217 code in lower case }
+        interval: { enum: [day, week, month, year] }
+        interval_count: { type: integer, minimum: 1 }
+        display: { type: string, description: "The price as text, such as 99.00 USD per month, or free" }
+    PublicUpgrade:
+      type: object
+      description: How an agent starts an upgrade, or why this deployment takes none
+      required: [available]
+      additionalProperties: false
+      properties:
+        available: { type: boolean }
+        reason: { type: string, description: Present when available is false }
+        plans: { type: array, items: { type: string }, description: The ids of the plans that can be bought }
+        method: { const: POST }
+        url: { type: string, description: "The upgrade address; {team} is the team's slug" }
+        steps: { type: array, items: { type: string } }
+      if: { properties: { available: { const: true } } }
+      then: { required: [plans, method, url, steps] }
+      else: { required: [reason] }
     Plans:
       type: object
       required: [plans]
@@ -1145,7 +1350,7 @@ components:
         amount:
           type: integer
           minimum: 0
-          description: "In the currency's smallest unit, as Stripe's unit_amount: 2900 with currency usd is 29.00 USD"
+          description: "In the currency's smallest unit, as Stripe's unit_amount: 9900 with currency usd is 99.00 USD"
         currency: { type: string, pattern: "^[a-z]{3}$", description: "ISO 4217 code in lower case, as Stripe reports it, such as usd" }
         interval: { enum: [day, week, month, year], description: "The billing period's unit" }
         interval_count: { type: integer, minimum: 1, description: "Periods per billing cycle: 1 with month is monthly" }

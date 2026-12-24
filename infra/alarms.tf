@@ -122,6 +122,49 @@ resource "aws_cloudwatch_metric_alarm" "engine_rejection_unattributed" {
   ok_actions          = local.alarm_actions
 }
 
+# A stored monitor is not in the rules the engine runs, so it sends no alerts (src/compiler/lambda.ts, recordUsage).
+# One alarm per cause, because an alarm that is already on says nothing new:
+#   monitors-excluded         the compiler cannot use it. Apply should have refused it, so the fault is the service's.
+#   monitors-engine-rejected  the engine refused it. Its team has to change it, which can take long.
+# Paused monitors, and unclaimed teams stopped at the end of their window, are in neither, so 0 is the normal value.
+#
+# The gauges are written about once a minute while an engine runs, and on every apply. Each of three 5-minute periods
+# in a row must hold a value above 0: a drop shorter than 5 minutes never alarms, and one of 15 minutes always does.
+# Maximum, because the compiler tries a refused monitor again after an engine upgrade: the gauge then reads 0 for a
+# minute or two, which must not announce a recovery. An alarm clears after one period of zeros. It also clears when
+# the compiler reports nothing for long enough; compiler-errors reports that.
+locals {
+  monitors_left_out = {
+    excluded = {
+      metric = "MonitorsExcluded"
+      text   = "The compiler cannot use at least one stored monitor and has left it out of the rules the ${var.engine_network} engine runs, in each of the last three 5-minute periods: it sends no alerts. Apply should have refused it, so this is a fault in the service, often from a release."
+    }
+    engine-rejected = {
+      metric = "MonitorsEngineRejected"
+      text   = "The ${var.engine_network} engine refused at least one monitor that apply accepted, and it has been left out of the rules in each of the last three 5-minute periods: it sends no alerts. Other monitors are not affected. Its team has to change it. If several appear at once, suspect the engine or a release."
+    }
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "monitors_left_out" {
+  for_each = local.monitors_left_out
+
+  alarm_name          = "${local.name}-monitors-${each.key}"
+  alarm_description   = "${each.value.text} While this alarm is on, another such monitor sends no new notification. To find it, use the query in docs/self-hosting.md, \"A monitor left out of the rules\", on /aws/lambda/${module.compiler.function_name}: the log line also holds customer content, so do not read it whole."
+  namespace           = local.metric_namespace
+  metric_name         = each.value.metric
+  dimensions          = { Network = var.engine_network }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+}
+
 # The engine is the product: no running task means no alerts for any team. Missing data
 # counts as breaching, so a stopped service alarms instead of going quiet.
 resource "aws_cloudwatch_metric_alarm" "engine_running" {

@@ -235,7 +235,10 @@ describe("LocalKeyCipher", () => {
     await assert.rejects(c.decrypt(ct, { team: "acme", channel: "other" }));
     await assert.rejects(c.decrypt(ct, { team: "globex", channel: "ops" }));
     const parts = ct.split(":");
-    parts[3] = Buffer.from("x").toString("base64");
+    // Flip one bit: a fixed value would sometimes be the ciphertext itself.
+    const sealed = Buffer.from(parts[3], "base64");
+    sealed[0] ^= 1;
+    parts[3] = sealed.toString("base64");
     await assert.rejects(c.decrypt(parts.join(":"), ctx));
     await assert.rejects(new LocalKeyCipher(randomBytes(32)).decrypt(ct, ctx));
   });

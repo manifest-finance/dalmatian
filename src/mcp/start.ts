@@ -17,6 +17,12 @@ To set a person up with Dalmatian, read ${url}/start.md and follow it.
 - [Set up Dalmatian](${url}/start.md): the steps an agent follows to install Dalmatian, sign the person in and propose monitors
 - [Add Dalmatian to Claude](${url}/connect): for a chat with no shell; the MCP endpoint is ${url}/mcp
 
+## API
+
+- [Index](${url}/): what this API offers, as JSON
+- [OpenAPI](${url}/openapi.json): the API's OpenAPI 3.1 description
+- [Plans](${url}/plans): plans, prices and limits as JSON, and how an agent starts an upgrade that a person pays for
+
 ## Source code
 
 - [Engine](${ENGINE_SOURCE}): watches the chain; a modified OpenZeppelin Monitor, AGPL-3.0

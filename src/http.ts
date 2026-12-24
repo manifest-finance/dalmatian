@@ -19,7 +19,9 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 
 export function toApiRequest(req: IncomingMessage, raw: Buffer): ApiRequest {
   const body = raw.toString("utf8");
-  const url = new URL(req.url ?? "/", "http://localhost");
+  const target = req.url ?? "/";
+  // Appended, not resolved: `//x` is a path here, as it is behind the gateway, never a host.
+  const url = target.startsWith("/") ? new URL(`http://localhost${target}`) : new URL(target, "http://localhost");
   const headers: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
   return {

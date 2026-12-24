@@ -80,8 +80,17 @@ import {
 import type { Monitor, Team } from "./domain/types.js";
 import { DEFAULT_ENGINE_STALE_SECONDS, engineHealth, engineMonitorProblem } from "./engine/health.js";
 import { ApiError, errorBody, STATUS } from "./errors.js";
+import {
+  indexDocument,
+  noRouteHeaders,
+  openapiDocument,
+  plansDocument,
+  PUBLIC_CACHE_CONTROL,
+  type PublicInfo,
+} from "./public.js";
 import { sharedFunctionWrites, unindexed } from "./shared-functions.js";
 import { lastGapEmailNote, notifyFailure, type FeedbackNotifier } from "./feedback/notify.js";
+import { bestEffort } from "./best-effort.js";
 import { warn, type Logger } from "./log.js";
 import { noGauge, type Gauge } from "./metrics.js";
 import { statusClass, usageLabels, type Principal } from "./usage/labels.js";
@@ -235,6 +244,8 @@ export interface AppDeps {
   elapsed?: () => number;
   /** Usage metrics, ApiRequests and ClientCommands. Default: none. */
   gauge?: Gauge;
+  /** Whether the MCP front serves its pages in front of this app; GET / then links them. */
+  mcp?: boolean;
   /** True for the app appAs builds for the MCP server, whose calls are attributed to client `mcp`. */
   inProcess?: boolean;
 }
@@ -246,6 +257,8 @@ const METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT", "PATCH", "DE
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 export const MAX_ALERTS = 1000;
+/** The longest an apply waits for the last-alert dates of the monitors it deleted or created to go. */
+const FORGET_WAIT_MS = 2000;
 const DAY = 24 * 3600_000;
 /** Attempts at an apply whose shared function entries another apply keeps changing (sharedFunctionWrites). */
 const APPLY_CONTENTION_ATTEMPTS = 5;
@@ -315,7 +328,7 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
       auth,
       raw: opts.raw ?? false,
       handler,
-      re: new RegExp("^" + template.replace(/\{\w+\}/g, "([^/]+)") + "$"),
+      re: new RegExp("^" + template.replace(/\./g, "\\.").replace(/\{\w+\}/g, "([^/]+)") + "$"),
     });
 
   // The usage request line attributes a request to a team only from here, after membership is established.
@@ -403,6 +416,25 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
       token_endpoint_auth_methods_supported: OAUTH_TOKEN_AUTH_METHODS,
     },
   }));
+
+  // Public reads: the same for everyone, from configuration alone. src/public.ts adds their CORS, OPTIONS and HEAD.
+  const publicInfo: PublicInfo = {
+    url: deps.oauth.issuer.replace(/\/+$/, ""),
+    networks: deps.networks,
+    mcp: deps.mcp ?? false,
+    signup: Boolean(deps.maxUnclaimedTeams),
+    // A Stripe client and a return URL, as Upgrades requires.
+    billing: !deps.billing?.returnUrl ? "off" : deps.billing.checkoutPaused ? "paused" : "on",
+  };
+  const publicRead = (path: string, body: unknown) =>
+    route("GET", path, false, async () => ({
+      status: 200,
+      headers: { "cache-control": PUBLIC_CACHE_CONTROL },
+      body,
+    }));
+  publicRead("/", indexDocument(publicInfo));
+  publicRead("/openapi.json", openapiDocument(publicInfo.url));
+  publicRead("/plans", plansDocument(publicInfo));
 
   // Team management. Checks run in the mock's order: membership (404, teamFor), then person-only (422
   // for a team token), then owner (403).
@@ -902,6 +934,16 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     }
   }
 
+  /**
+   * After an apply: a deleted monitor's last-alert date goes with it. A created one's name may have been used before,
+   * so a date left there (an alert in flight when that monitor was deleted, or a failure here) goes too. The apply is
+   * already stored, so a failure is only logged. Never rejects.
+   */
+  async function forgetLastAlerts(team: string, monitors: string[]): Promise<void> {
+    const failure = await bestEffort(() => stores.alerts.forgetLastAlerts(team, monitors), FORGET_WAIT_MS);
+    if (failure) warn(logger, "last alert dates not removed", { team, kind: failure.name });
+  }
+
   route("PUT", "/v1/teams/{team}/monitors", true, async (c) => {
     const t = await teamFor(c);
     // A bare or a quoted revision; unbalanced quotes are not a match.
@@ -935,7 +977,8 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     const next = checkList(t, monitors);
     let shared = await sharedFunctionWrites(stores.teams, t, next);
     const { changes } = diff(t.monitors, next);
-    const names = changes.filter((x) => x.action === "delete").map((x) => x.name);
+    const named = (action: "create" | "delete") => changes.filter((x) => x.action === action).map((x) => x.name);
+    const names = named("delete");
     if (names.length && !prune) throw new ApiError("prune_required", `would delete ${names.join(", ")}`, { names });
     if (t.limit !== null && next.length > t.limit) {
       throw new ApiError("quota_exceeded", `${next.length} monitors exceeds the limit of ${t.limit}`, {
@@ -969,7 +1012,12 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     }
     if (!r.ok && r.reason === "unindexed") throw unindexed();
     if (r.ok) {
-      await queueCompile(applyQueue, t.slug, r.team.revision, t.monitors, r.team.monitors);
+      const forgotten = forgetLastAlerts(t.slug, [...named("delete"), ...named("create")]);
+      try {
+        await queueCompile(applyQueue, t.slug, r.team.revision, t.monitors, r.team.monitors);
+      } finally {
+        await forgotten;
+      }
       return { status: 200, body: monitorSet(r.team) };
     }
     if (r.reason === "stale") throw stale(r.current);
@@ -1052,6 +1100,7 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     const alerts = await stores.alerts.list(t.slug, {
       monitor: monitor ?? undefined,
       since: cutoff,
+      now: now(),
       limit: MAX_ALERTS,
     });
     return { status: 200, body: { alerts } };
@@ -1177,7 +1226,11 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     };
     try {
       const match = routes.map((r) => ({ r, m: r.method === method ? r.re.exec(req.path) : null })).find((x) => x.m);
-      if (!match) return finish(json(404, { error: { code: "not_found", message: `no route ${method} ${req.path}` } }));
+      if (!match) {
+        const otherMethodExists = routes.some((r) => r.re.test(req.path));
+        const headers = noRouteHeaders(req, otherMethodExists);
+        return finish(json(404, { error: { code: "not_found", message: `no route ${method} ${req.path}` } }, headers));
+      }
       const { r, m } = match;
       template = r.template;
       let reply: Reply;

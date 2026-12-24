@@ -17,10 +17,17 @@
 //    only if a step before delivery fails or a job cannot be queued. A
 //    redelivered record re-runs only the channels whose delivery record is
 //    still at step 0 (state.ts), so it never forks a retry chain.
+// 6. Beside the deliveries, store the date of each monitor's latest alert,
+//    which `status` shows once the alert itself has expired. Best effort: it
+//    holds up nothing, and a failure is only logged. `status` also reads
+//    history, so a missed date matters only if the monitor then stays quiet
+//    until that alert expires (scripts/seed-last-alerts.ts repairs it).
 //
 // A malformed envelope is logged by its errors, size and hash only: its body
 // is arbitrary input and may carry anything.
 import type { Context, SQSBatchResponse, SQSEvent, SQSRecord } from "aws-lambda";
+import { bestEffort } from "../best-effort.js";
+import { warn } from "../log.js";
 import type { ChannelSource } from "./channels.js";
 import { matchesEntry, type DeadmanEntry, type DeadmanStore } from "./deadman.js";
 import { createHash } from "node:crypto";
@@ -59,6 +66,9 @@ interface Task {
   channel: DeliveryChannel;
 }
 
+/** The longest an invocation waits for the last-alert dates, counted from when its deliveries start. */
+export const LAST_ALERT_WAIT_MS = 2000;
+
 export function createRouter(deps: RouterDeps) {
   const log = deps.logger;
 
@@ -68,8 +78,27 @@ export function createRouter(deps: RouterDeps) {
     }
   }
 
-  /** Steps 1-4 for one record. Returns its deliveries; throws to fail the record. */
-  async function prepare(record: SQSRecord): Promise<Task[]> {
+  /** Step 6: one write per monitor, however many of its alerts the batch held. Never rejects. */
+  async function keepLastAlerts(alerts: AlertEnvelope[], deadline: number | undefined): Promise<void> {
+    const latest = new Map<string, { team: string; monitor: string; at: string }>();
+    for (const e of alerts) {
+      const key = JSON.stringify([e.team_id, e.monitor]);
+      const at = latest.get(key)?.at;
+      if (at === undefined || Date.parse(e.occurred_at) > Date.parse(at)) {
+        latest.set(key, { team: e.team_id, monitor: e.monitor, at: e.occurred_at });
+      }
+    }
+    const wait = deadline === undefined ? LAST_ALERT_WAIT_MS : Math.min(LAST_ALERT_WAIT_MS, deadline - Date.now());
+    await Promise.all(
+      [...latest.values()].map(async ({ team, monitor, at }) => {
+        const failure = await bestEffort(() => deps.history.recordLastAlert(team, monitor, at), Math.max(0, wait));
+        if (failure) warn(log, "last alert date not stored", { team, monitor, error: errorCode(failure) });
+      }),
+    );
+  }
+
+  /** Steps 1-4 for one record. Adds its alert to `alerts`; returns its deliveries; throws to fail the record. */
+  async function prepare(record: SQSRecord, alerts: AlertEnvelope[]): Promise<Task[]> {
     const parsed = parseBody(record.body);
     const result =
       parsed.error === undefined ? validateEnvelope(parsed.detail) : { ok: false as const, errors: [parsed.error] };
@@ -109,17 +138,19 @@ export function createRouter(deps: RouterDeps) {
       log.info("monitor no longer exists; alert recorded, not delivered", fields);
       return [];
     }
+    alerts.push(e);
     return channels.map((channel) => ({ record, envelope: e, channel }));
   }
 
   return async (event: SQSEvent, context?: Pick<Context, "getRemainingTimeInMillis">): Promise<SQSBatchResponse> => {
     const failed = new Set<string>();
     const tasks: Task[] = [];
+    const alerts: AlertEnvelope[] = [];
     // Records are prepared in order, so two events for one monitor reach its
     // lanes in the order they arrived.
     for (const record of event.Records) {
       try {
-        tasks.push(...(await prepare(record)));
+        tasks.push(...(await prepare(record, alerts)));
       } catch (err) {
         failed.add(record.messageId);
         log.error("record failed before delivery", { messageId: record.messageId, error: errorCode(err) });
@@ -128,7 +159,7 @@ export function createRouter(deps: RouterDeps) {
     }
     // Without a Lambda context (tests, local runs) there is no deadline.
     const deadline = invocationDeadline(context);
-    await Promise.all(
+    const deliveries = Promise.all(
       tasks.map(async (t) => {
         try {
           await dispatch(t.envelope, t.channel, { seq: 0, deadline }, deps);
@@ -146,6 +177,7 @@ export function createRouter(deps: RouterDeps) {
         }
       }),
     );
+    await Promise.all([deliveries, keepLastAlerts(alerts, deadline)]);
     return { batchItemFailures: [...failed].map((itemIdentifier) => ({ itemIdentifier })) };
   };
 }

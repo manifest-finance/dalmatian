@@ -16,6 +16,7 @@ import { SnsFeedbackNotifier } from "./feedback/notify.js";
 import type { Handler } from "./http.js";
 import { jsonLogger } from "./log.js";
 import { createFront, type McpConfig } from "./mcp/front.js";
+import { withPublicReads } from "./public.js";
 import { LocalKeyCipher, type SecretCipher } from "./secrets/cipher.js";
 import { KmsCipher } from "./secrets/kms.js";
 import { lazy, ssmParameterReader, type ParameterReader } from "./secrets/parameter.js";
@@ -399,6 +400,7 @@ export function buildApp(
     backtester: new UnsupportedBacktester(),
     oauth: config.oauth,
     networks: config.networks,
+    mcp: config.mcp !== undefined,
     planTtlMs: config.planTtlMs,
     engineStaleSeconds: config.engineStaleSeconds,
     maxUnclaimedTeams: config.maxUnclaimedTeams,
@@ -425,5 +427,5 @@ export function buildApp(
       logger: jsonLogger,
     });
   }
-  return withBillingReturnPage(handler, jsonLogger);
+  return withPublicReads(withBillingReturnPage(handler, jsonLogger), config.mcp !== undefined, jsonLogger);
 }

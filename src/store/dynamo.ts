@@ -83,8 +83,26 @@
 //         type, session, spent, expires_at. They have no list_key, so no plan read
 //         returns one.
 //
-// alerts  pk=team (S), sk=<ISO time>#<id> (S); GSI "by-monitor" on team_monitor (S), sk.
-//         Written by the alert path; read newest first by status and alerts.
+// alerts  pk=team (S), sk (S); GSI "by-monitor" on team_monitor (S), sk.
+//   Alert item    team=<slug> sk=<ISO time>#<id>, team_monitor, the alert's fields and expires_at (N, epoch seconds,
+//                 the table's TTL attribute, ALERT_RETENTION_DAYS after the alert's own time). Written by the alert
+//                 path; read newest first by status and alerts, never past that age: TTL deletion can lag by days.
+//   Last alert    team=last#<slug> sk=<monitor>: last_alert_at (S, ISO). The date of a monitor's latest alert, which
+//                 status shows after the alert has expired. No expires_at, so it stays until it is removed, and no
+//                 team_monitor, so the index does not hold it. "#" is in no slug, so the partition is no team's and
+//                 no read of alerts returns one.
+//                 PUT monitors removes the dates of the monitors it deletes, and of those it creates. Four things
+//                 leave the date of a deleted monitor behind, unseen until a monitor of that name is created, which
+//                 removes it:
+//                 - PUT monitors failed to remove it (logged).
+//                 - The router wrote it just after: it had looked the monitor up before the delete. Closing that
+//                   takes either a transaction with a condition on the team item, which can make an apply fail with a
+//                   conflict while alerts arrive, or a second look and a delete, which adds a read for every date
+//                   written and a right to delete (on "last#" partitions only) to the alert path. Neither is worth a
+//                   monitor's name and a time.
+//                 - scripts/seed-last-alerts.ts wrote it just after, and its own removal was refused or never ran.
+//                 - The sweeper of unclaimed teams, which empties a team through this store and not through the API.
+//                   Its slug is never used again, so nothing removes that date.
 import { randomUUID } from "node:crypto";
 import {
   ConditionalCheckFailedException,
@@ -142,6 +160,7 @@ import {
   type RejectionState,
   type RejectionStore,
 } from "../compiler/rejections.js";
+import { alertExpiresAt, laterDate, oldestKeptAlert } from "../domain/alert-retention.js";
 import type { Alert, Channel, ChannelType, Monitor, Team } from "../domain/types.js";
 import {
   ATTEMPT_ID,
@@ -1984,6 +2003,7 @@ export class DynamoLinkStore implements LinkStore {
 }
 
 const alertSk = (a: Alert) => `${new Date(a.at).toISOString()}#${a.id}`;
+const lastAlertsPk = (team: string) => `last#${team}`;
 const teamMonitor = (team: string, monitor: string) => JSON.stringify([team, monitor]);
 const toAlert = (i: Record<string, any>): Alert => ({
   id: i.id,
@@ -2011,13 +2031,69 @@ export class DynamoAlertStore implements AlertStore {
       await this.db.send(
         new PutCommand({
           TableName: this.table,
-          Item: { team, sk: alertSk(a), team_monitor: teamMonitor(team, a.monitor), ...a },
+          Item: {
+            team,
+            sk: alertSk(a),
+            team_monitor: teamMonitor(team, a.monitor),
+            ...a,
+            expires_at: alertExpiresAt(a.at),
+          },
           ConditionExpression: "attribute_not_exists(sk)",
         }),
       );
     } catch (e) {
       if (!(e instanceof ConditionalCheckFailedException)) throw e;
     }
+  }
+
+  async recordLastAlert(team: string, monitor: string, at: string): Promise<void> {
+    try {
+      await this.db.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: { team: lastAlertsPk(team), sk: monitor },
+          UpdateExpression: "SET last_alert_at = :at",
+          ConditionExpression: "attribute_not_exists(last_alert_at) OR last_alert_at < :at",
+          // One fixed-width form, so the comparison of strings is one of dates.
+          ExpressionAttributeValues: { ":at": new Date(at).toISOString() },
+        }),
+      );
+    } catch (e) {
+      if (!(e instanceof ConditionalCheckFailedException)) throw e;
+    }
+  }
+
+  async forgetLastAlerts(team: string, monitors: string[]): Promise<void> {
+    if (!monitors.length) return;
+    // Most monitors have never alerted: read which dates exist rather than delete one per name.
+    const stored = await this.lastAlerts(team);
+    await Promise.all(
+      monitors
+        .filter((m) => stored.has(m))
+        .map((m) =>
+          this.db.send(new DeleteCommand({ TableName: this.table, Key: { team: lastAlertsPk(team), sk: m } })),
+        ),
+    );
+  }
+
+  /** Every date recordLastAlert stored for the team, by monitor. */
+  async lastAlerts(team: string): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    let start: Record<string, any> | undefined;
+    do {
+      const r = await this.db.send(
+        new QueryCommand({
+          TableName: this.table,
+          KeyConditionExpression: "team = :t",
+          ExpressionAttributeValues: { ":t": lastAlertsPk(team) },
+          ConsistentRead: true,
+          ExclusiveStartKey: start,
+        }),
+      );
+      for (const i of r.Items ?? []) out.set(String(i.sk), String(i.last_alert_at));
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return out;
   }
 
   private async query(input: QueryCommandInput, limit: number): Promise<Alert[]> {
@@ -2031,15 +2107,16 @@ export class DynamoAlertStore implements AlertStore {
     return out;
   }
 
-  async list(team: string, opts: { monitor?: string; since?: number; limit: number }): Promise<Alert[]> {
-    const lower = opts.since === undefined ? undefined : new Date(Math.max(0, opts.since)).toISOString();
+  async list(team: string, opts: { monitor?: string; since?: number; now?: number; limit: number }): Promise<Alert[]> {
+    // In the key condition, not a filter: an expired alert takes no place in a page or in `limit`.
+    const lower = new Date(Math.max(opts.since ?? 0, oldestKeptAlert(opts.now ?? Date.now()))).toISOString();
     if (opts.monitor !== undefined) {
       return this.query(
         {
           TableName: this.table,
           IndexName: "by-monitor",
-          KeyConditionExpression: lower ? "team_monitor = :tm AND sk >= :lo" : "team_monitor = :tm",
-          ExpressionAttributeValues: { ":tm": teamMonitor(team, opts.monitor), ...(lower ? { ":lo": lower } : {}) },
+          KeyConditionExpression: "team_monitor = :tm AND sk >= :lo",
+          ExpressionAttributeValues: { ":tm": teamMonitor(team, opts.monitor), ":lo": lower },
           ScanIndexForward: false,
         },
         opts.limit,
@@ -2048,8 +2125,8 @@ export class DynamoAlertStore implements AlertStore {
     return this.query(
       {
         TableName: this.table,
-        KeyConditionExpression: lower ? "team = :t AND sk >= :lo" : "team = :t",
-        ExpressionAttributeValues: { ":t": team, ...(lower ? { ":lo": lower } : {}) },
+        KeyConditionExpression: "team = :t AND sk >= :lo",
+        ExpressionAttributeValues: { ":t": team, ":lo": lower },
         ScanIndexForward: false,
       },
       opts.limit,
@@ -2061,8 +2138,6 @@ export class DynamoAlertStore implements AlertStore {
     if (!monitors.length) return out;
     // One query counts the last 24 hours for every monitor and finds their latest alert in it.
     // Each page is folded in as it arrives, so memory stays at one page whatever the alert volume.
-    // A per-monitor counter written by the alert path would make this a single read; that
-    // belongs with the alert path, which does not exist yet.
     const projection = { ProjectionExpression: "#m, #at", ExpressionAttributeNames: { "#m": "monitor", "#at": "at" } };
     let start: Record<string, any> | undefined;
     do {
@@ -2085,24 +2160,30 @@ export class DynamoAlertStore implements AlertStore {
       }
       start = r.LastEvaluatedKey;
     } while (start);
-    // Monitors quiet for a day need one indexed lookup each for their latest alert.
+    // Monitors quiet for a day need one indexed lookup each for their latest alert still kept, and the dates stored
+    // for them (one query), which outlive the alerts. The later wins: the alert path writes the stored date best
+    // effort, so it can be missing or behind.
     const quiet = monitors.filter((m) => out.get(m)!.lastAlertAt === null);
-    await Promise.all(
-      quiet.map(async (m) => {
-        const [latest] = await this.query(
-          {
-            TableName: this.table,
-            IndexName: "by-monitor",
-            KeyConditionExpression: "team_monitor = :tm",
-            ExpressionAttributeValues: { ":tm": teamMonitor(team, m) },
-            ScanIndexForward: false,
-            Limit: 1,
-          },
-          1,
-        );
-        if (latest) out.get(m)!.lastAlertAt = latest.at;
-      }),
-    );
+    if (!quiet.length) return out;
+    const lower = new Date(oldestKeptAlert(now)).toISOString();
+    const [stored, kept] = await Promise.all([
+      this.lastAlerts(team),
+      Promise.all(
+        quiet.map((m) =>
+          this.query(
+            {
+              TableName: this.table,
+              IndexName: "by-monitor",
+              KeyConditionExpression: "team_monitor = :tm AND sk >= :lo",
+              ExpressionAttributeValues: { ":tm": teamMonitor(team, m), ":lo": lower },
+              ScanIndexForward: false,
+            },
+            1,
+          ),
+        ),
+      ),
+    ]);
+    quiet.forEach((m, i) => (out.get(m)!.lastAlertAt = laterDate(kept[i][0]?.at, stored.get(m))));
     return out;
   }
 }

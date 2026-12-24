@@ -169,17 +169,30 @@ function sameMonitors(monitors: readonly { engineName: string }[], published: Re
   return names.every((n) => n !== null) && want.length === have.length && want.every((n, i) => n === have[i]);
 }
 
+/** The engine refused the monitor (rejections.ts), as opposed to the compiler finding a fault in what is stored. */
+const isEngineRejection = (e: CompileError): boolean => e.code === "engine_rejected";
+
 /**
- * Usage gauges, from the scan every run already makes: all teams, teams with at least one monitor, the
- * monitors in this network's snapshot, and the monitors the compiler left out of it. Team-free by design.
+ * Usage gauges, from the scan every run already makes: all teams, teams with at least one monitor, the monitors in
+ * this network's snapshot, and the monitors that should be in it and are not. Team-free by design.
+ *
+ * An alarm watches each of the last two (infra/alarms.tf, monitors_left_out). They are apart so that a monitor the
+ * engine refused, which its team has to change, never hides a stored monitor the compiler cannot use, which apply
+ * should have refused. Both count monitors, not errors: a monitor with several errors counts once, and so does a team
+ * left out whole. Paused monitors are not counted. `errors` are compile()'s own: teams stopped on purpose
+ * (unclaimed.ts) are not faults and stay stored for 16 days, so the caller leaves them out.
  */
 export function recordUsage(
   gauge: Gauge,
   network: string,
   teams: readonly TeamRules[],
   compiled: number,
-  excluded: number,
+  errors: readonly CompileError[],
 ): void {
+  const paused = (e: CompileError) =>
+    e.index !== null && teams.find((t) => t.slug === e.team)?.monitors?.[e.index]?.enabled === false;
+  const monitorsIn = (some: readonly CompileError[]) =>
+    new Set(some.filter((e) => !paused(e)).map((e) => JSON.stringify([e.team, e.index]))).size;
   gauge("Teams", {}, teams.length, "Count");
   gauge(
     "TeamsWithMonitors",
@@ -188,7 +201,8 @@ export function recordUsage(
     "Count",
   );
   gauge("MonitorsEnabled", { Network: network }, compiled, "Count");
-  gauge("MonitorsExcluded", { Network: network }, excluded, "Count");
+  gauge("MonitorsExcluded", { Network: network }, monitorsIn(errors.filter((e) => !isEngineRejection(e))), "Count");
+  gauge("MonitorsEngineRejected", { Network: network }, monitorsIn(errors.filter(isEngineRejection)), "Count");
 }
 
 /** A scheduled event older than this is skipped: the next minute's check supersedes it. */
@@ -292,7 +306,7 @@ export function createCompilerHandler(deps: CompilerDeps) {
     }
     const { snapshot } = result;
     const errors = [...result.errors, ...stopped.errors];
-    recordUsage(gauge, deps.network, teams, snapshot.monitors.length, errors.length);
+    recordUsage(gauge, deps.network, teams, snapshot.monitors.length, result.errors);
 
     if (trigger === "schedule" && !changed && sameMonitors(snapshot.monitors, current)) {
       if (previousVersion === null || state.statusVersion === previousVersion) {
@@ -328,7 +342,12 @@ export function createCompilerHandler(deps: CompilerDeps) {
       });
     }
     if (errors.length) {
-      log.error("monitors left out of the snapshot", { version: snapshot.version, errors: errors.slice(0, 50) });
+      // The compiler's own errors first, then engine rejections, then stopped teams, so the cap never cuts a fault
+      // for the sake of the other two.
+      const ordered = [...result.errors]
+        .sort((a, b) => Number(isEngineRejection(a)) - Number(isEngineRejection(b)))
+        .concat(stopped.errors);
+      log.error("monitors left out of the snapshot", { version: snapshot.version, errors: ordered.slice(0, 50) });
     }
     const target = publishSnapshot(deps.snapshotDir, snapshot);
     // Fenced by version: a slower run that published an older version cannot overwrite these afterwards.

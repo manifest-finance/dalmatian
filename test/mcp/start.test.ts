@@ -98,6 +98,7 @@ describe("start page", () => {
     const text = await res.text();
     assert.match(text, /^# Dalmatian\n/);
     assert.ok(text.includes(`${MCP_CONFIG.publicUrl}/start.md`));
+    for (const path of ["/openapi.json", "/plans"]) assert.ok(text.includes(`${MCP_CONFIG.publicUrl}${path})`), path);
   });
 
   it("offers the engine's and the API's source, with their licences, on both pages", async () => {
