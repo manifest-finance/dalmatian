@@ -60,14 +60,54 @@ describe("POST /v1/teams/{team}/claim", () => {
     const after = mock.team(slug);
     assert.equal(JSON.stringify({ m: after.monitors, c: after.channels, r: after.revision }), kept);
     assert.equal((await get(`/v1/teams/${slug}/alerts`, USERS.solo.token)).body.alerts.length, 1);
-    assert.equal((await get(`/v1/teams/${slug}/monitors`, token)).status, 200);
     const me = await get("/v1/me", USERS.solo.token);
     assert.ok(me.body.teams.some((t: { slug: string; role: string }) => t.slug === slug && t.role === "owner"));
     const up = await call(mock.url, "POST", `/v1/teams/${slug}/upgrade`, USERS.solo.token, { plan: "pro" });
     assert.doesNotMatch(JSON.stringify(up.body), /dalmatian claim/);
   });
 
-  it("applies after the claim a 4-monitor plan issued before it, and refuses it before", async () => {
+  it("cancels the sign-up token, says so in the answer, and leaves the owner to issue a new one", async () => {
+    const { slug, token } = await signup();
+    assert.equal((await get(`/v1/teams/${slug}/monitors`, token)).status, 200);
+    const { signup_token } = json(await claim(slug, USERS.solo.token, token));
+    assert.equal(signup_token.revoked, true);
+    assert.match(signup_token.next, /is cancelled: a request with it now answers 401/);
+    assert.ok(signup_token.next.includes(`POST /v1/teams/${slug}/tokens`));
+
+    // The normal 401, the same as for a token that never existed.
+    const old = [
+      await get(`/v1/teams/${slug}/monitors`, token),
+      await get("/v1/me", token),
+      await plan(mock.url, slug, token, [monitor("A")], 0),
+    ];
+    const unknown = await get("/v1/me", `lkt_${"0".repeat(32)}_${"a".repeat(43)}`);
+    assert.equal(unknown.status, 401);
+    for (const r of old) assert.deepEqual(r, unknown);
+    // Only a claim's answer carries the field.
+    const me = await get("/v1/me", USERS.solo.token);
+    assert.ok(!JSON.stringify(me.body).includes("signup_token"));
+
+    assert.deepEqual((await get(`/v1/teams/${slug}/tokens`, USERS.solo.token)).body.tokens, []);
+    const issued = await call(mock.url, "POST", `/v1/teams/${slug}/tokens`, USERS.solo.token, { name: "agent" });
+    assert.equal(issued.status, 201);
+    assert.equal((await get(`/v1/teams/${slug}/monitors`, issued.body.token)).status, 200);
+  });
+
+  it("changes nothing when a claim is repeated, and never touches a token issued after it", async () => {
+    const { slug, token } = await signup();
+    assert.equal((await claim(slug, USERS.solo.token, token)).status, 200);
+    const issued = await call(mock.url, "POST", `/v1/teams/${slug}/tokens`, USERS.solo.token, { name: "agent" });
+    for (const again of [USERS.solo.token, USERS.solo2.token]) {
+      assert.equal((await claim(slug, again, token)).status, 404);
+      assert.equal((await claim(slug, again, issued.body.token)).status, 404);
+    }
+    assert.equal((await get(`/v1/teams/${slug}/monitors`, issued.body.token)).status, 200);
+    // How the person finds the account when the first answer was lost.
+    const me = await get("/v1/me", USERS.solo.token);
+    assert.ok(me.body.teams.some((t: { slug: string; role: string }) => t.slug === slug && t.role === "owner"));
+  });
+
+  it("applies after the claim a 4-monitor list it refused before", async () => {
     const { slug, token } = await signup();
     const four = [monitor("A"), monitor("B"), monitor("C"), monitor("D")];
     // The API issues a plan over the limit; only the apply is refused.
@@ -75,8 +115,9 @@ describe("POST /v1/teams/{team}/claim", () => {
     assert.equal(issued.status, 200);
     assert.equal((await put(mock.url, slug, token, issued.body.plan_id, four, 0)).status, 403);
     assert.equal((await claim(slug, USERS.solo.token, token)).status, 200);
-    // A plan belongs to the caller that asked for it, so the sign-up token, which still works, applies it.
-    assert.equal((await put(mock.url, slug, token, issued.body.plan_id, four, 0)).status, 200);
+    // A plan belongs to the caller that asked for it, so the person plans again.
+    assert.equal((await put(mock.url, slug, USERS.solo.token, issued.body.plan_id, four, 0)).status, 409);
+    assert.equal((await apply(mock.url, slug, USERS.solo.token, four, 0)).status, 200);
     assert.equal((await apply(mock.url, slug, USERS.solo.token, [...four, monitor("E")], 1)).status, 200);
   });
 
@@ -114,9 +155,11 @@ describe("POST /v1/teams/{team}/claim", () => {
       assert.equal(r.text, refusals.wrongSecret.text, why);
     }
     assert.equal(json(refusals.wrongSecret).error.code, "not_found");
-    // Nothing was claimed by a refused request.
-    assert.equal(mock.team(a.slug).plan, "unclaimed");
-    assert.equal(mock.team(b.slug).plan, "unclaimed");
+    // Nothing was claimed by a refused request, and no token was cancelled.
+    for (const kept of [a, b, e]) {
+      assert.equal(mock.team(kept.slug).plan, "unclaimed");
+      assert.equal((await mock.stores.tokens.getToken(idOf(kept.token)))?.revokedAt, null);
+    }
   });
 
   it("lets only one of two simultaneous claims win", async () => {
@@ -151,6 +194,7 @@ describe("POST /v1/teams/{team}/claim", () => {
     assert.equal(r.status, 403);
     assert.equal(json(r).error.code, "quota_exceeded");
     assert.equal(mock.team(slug).plan, "unclaimed");
+    assert.equal((await get(`/v1/teams/${slug}/monitors`, token)).status, 200, "the token still works");
     assert.equal((await claim(slug, USERS.solo2.token, token)).status, 200);
   });
 
@@ -163,6 +207,7 @@ describe("POST /v1/teams/{team}/claim", () => {
       throw new Error("boom");
     };
     assert.equal((await claim(second.slug, USERS.solo.token, second.token)).status, 500);
+    assert.equal((await get(`/v1/teams/${second.slug}/monitors`, second.token)).status, 200, "not cancelled");
     assert.ok(mock.errors.length > 0);
     const logged = JSON.stringify([mock.requests, mock.infos, mock.errors]);
     for (const t of [token, second.token]) {

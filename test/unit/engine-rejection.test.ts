@@ -117,6 +117,7 @@ describe("engine rejection feedback, end to end", () => {
       snapshotDir: dir,
       network: NET,
       statuses: {
+        get: (team, network) => mock.stores.compileStatus.get(team, network),
         replace: async (network, statuses, fence) => {
           if (failStatuses) throw new Error("throttled");
           const pause = beforeStatuses;
@@ -323,6 +324,33 @@ describe("engine rejection feedback, end to end", () => {
       assert.equal(readCurrentVersion(dir), "v2", "repairing statuses publishes nothing");
       assert.equal((await status("acme")).byName[BAD.name].state, "not_running");
       assert.match((await status("acme")).byName[BAD.name].reason, /uint160/);
+      assert.deepEqual(await tick(), { published: false, why: "not_failing" }, "and then stays idle");
+    });
+
+    it("rewrites statuses recorded in the old format, even when CURRENT's statuses were confirmed", async () => {
+      await seedTheLiveMode();
+      await tick();
+      await relay("v2", null, GOOD);
+      // As a compiler from before compiled_at left them: CURRENT confirmed, no status format, records without a time.
+      const state = await rejections.get(NET);
+      await rejections.put(NET, { rejections: state.rejections, statusVersion: "v2" }, state.rev);
+      const teams = ["acme", "globex", "initech"];
+      const old = new Map();
+      for (const team of teams) {
+        const record = { ...(await mock.stores.compileStatus.get(team, NET))! };
+        assert.ok(record.compiledAt, `${team} has a record with a time`);
+        delete record.compiledAt;
+        old.set(team, record);
+      }
+      await mock.stores.compileStatus.replace(NET, old);
+      clock += 30_000;
+      assert.deepEqual(await tick(), { published: false, why: "statuses repaired" });
+      assert.ok(lines.some((l) => l.msg === "compile statuses repaired"));
+      assert.equal(readCurrentVersion(dir), "v2", "the migration publishes nothing");
+      for (const team of teams) {
+        assert.equal((await mock.stores.compileStatus.get(team, NET))?.compiledAt, new Date(clock).toISOString());
+      }
+      assert.equal((await rejections.get(NET)).statusFormat, 2);
       assert.deepEqual(await tick(), { published: false, why: "not_failing" }, "and then stays idle");
     });
 

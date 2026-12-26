@@ -97,6 +97,23 @@ describe("billing: transition table", () => {
 
 describe("billing: ownership rule", () => {
   describe("1. S is the owner", () => {
+    for (const status of ["canceled", "incomplete_expired"] as const) {
+      it(`1. an owner that is ${status} leaves no billing email, and no later sync of it brings one back`, () => {
+        const d = decideSync(input({ billing: owned("active"), sub: sub({ id: "sub_O", status }) }));
+        assert.equal(d.case, "1");
+        assert.equal(d.billing.billingEmail, null);
+        const late = decideSync(input({ billing: d.billing, sub: sub({ id: "sub_O", status }) }));
+        assert.equal(late.billing.billingEmail, null);
+      });
+    }
+
+    for (const status of ["active", "past_due", "unpaid", "paused"] as const) {
+      it(`1. an owner that is ${status} keeps its payer's email`, () => {
+        const d = decideSync(input({ billing: owned("active"), sub: sub({ id: "sub_O", status }) }));
+        assert.equal(d.billing.billingEmail, "payer@example.com");
+      });
+    }
+
     it("active: records the status and sets the catalogue plan", () => {
       const d = decideSync(
         input({ billing: owned("past_due"), team: { plan: "pro", limit: 100 }, sub: sub({ id: "sub_O" }) }),

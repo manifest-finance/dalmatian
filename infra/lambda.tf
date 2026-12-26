@@ -184,6 +184,13 @@ data "aws_iam_policy_document" "api" {
     resources = [for p in values(local.stripe_parameters) : p.arn]
   }
 
+  # The WorkOS API key DELETE /v1/me deletes the user with, under the same parameters key.
+  statement {
+    sid       = "WorkosParameter"
+    actions   = ["ssm:GetParameter"]
+    resources = [local.workos_api_key_parameter.arn]
+  }
+
   statement {
     sid       = "DataKeyDecrypt"
     actions   = ["kms:Decrypt"]
@@ -236,6 +243,8 @@ module "api" {
     LOOKOUT_STRIPE_API_KEY_PARAMETER        = local.stripe_parameters.api_key.name
     LOOKOUT_STRIPE_MODE                     = var.stripe_mode
     LOOKOUT_FEEDBACK_TOPIC_ARN              = aws_sns_topic.feedback.arn
+    # Account deletion: read before DELETE /v1/me writes anything, which answers 503 without it.
+    LOOKOUT_WORKOS_API_KEY_PARAMETER = local.workos_api_key_parameter.name
     # ApiRequests and ClientCommands usage metrics (usage.tf).
     LOOKOUT_METRIC_NAMESPACE = local.metric_namespace
     }, var.billing_return_url == null ? {} : {

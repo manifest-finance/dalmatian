@@ -54,6 +54,7 @@ import { RejectionConflict, type RejectionState, type RejectionStore } from "../
 import {
   BillingManagedError,
   cappedStatus,
+  TEST_SEND_WINDOW_MS,
   versionNumber,
   type AddChannelOutcome,
   type BillingStore,
@@ -121,6 +122,10 @@ export class MemoryTeamStore implements TeamStore, TeamAdmin {
   readonly invites = new Map<string, InviteRecord>();
   /** Slugs of deleted teams, which stay taken (the DynamoDB store keeps a tombstone). */
   readonly deleted = new Set<string>();
+  /** Unclaimed teams the sweep removed, by slug: when, until removalDone. */
+  private readonly removals = new Map<string, number>();
+  /** Members of deleted teams that clearDeletedTeam has not removed yet. */
+  private readonly leftovers = new Map<string, string[]>();
   /** Tokens by id; MemoryTokenStore shares this map, and the unclaimed-team writes check and write it. */
   readonly tokens = new Map<string, TokenRecord>();
   /** Sign-ups per IP window key, and the live unclaimed teams: the DynamoDB store's counter items. */
@@ -169,19 +174,37 @@ export class MemoryTeamStore implements TeamStore, TeamAdmin {
     revision: number,
     billingVersion: number,
     actor: Actor,
+    // The memory tombstone is the slug alone, so of `forget` only the billing email is left to drop here.
+    opts: { forget?: boolean; onlyMember?: string } = {},
   ): Promise<"deleted" | "conflict" | "forbidden"> {
     const t = this.find(slug);
     const b = this.billing.get(slug) ?? emptyBilling(slug);
     if (!t || t.revision !== revision || t.monitors.length || b.version !== billingVersion) return "conflict";
-    if (!isOwner(this.memberRecords(t), actor)) return "forbidden";
+    const members = this.memberRecords(t);
+    if (!isOwner(members, actor)) return "forbidden";
+    if (opts.onlyMember !== undefined && members.some((m) => m.principal !== opts.onlyMember)) return "conflict";
+    if (b.version > 0)
+      this.billing.set(slug, { ...b, version: b.version + 1, ...(opts.forget ? { billingEmail: null } : {}) });
     this.tombstone(slug);
     return "deleted";
   }
 
   private tombstone(slug: string): void {
+    this.leftovers.set(slug, this.teams.get(slug)?.members ?? []);
     this.teams.delete(slug);
     this.deleted.add(slug);
-    for (const [id, i] of this.invites) if (i.team === slug) this.invites.delete(id);
+  }
+
+  async deletedTeams(principal: string, slugs: string[] = []): Promise<string[]> {
+    const mine = [...this.leftovers].filter(([, members]) => members.includes(principal)).map(([slug]) => slug);
+    return [...new Set([...mine, ...slugs.filter((s) => this.deleted.has(s))])].sort();
+  }
+
+  async clearDeletedTeam(slug: string): Promise<void> {
+    if (this.deleted.has(slug)) {
+      for (const [id, i] of this.invites) if (i.team === slug) this.invites.delete(id);
+      this.leftovers.delete(slug);
+    }
   }
 
   async createUnclaimedTeam(
@@ -216,8 +239,9 @@ export class MemoryTeamStore implements TeamStore, TeamAdmin {
       return "not_found";
     }
     if ([...this.teams.values()].filter((x) => x.createdBy === person).length >= maxCreated) return "limit";
+    for (const x of this.tokens.values()) if (x.team === slug && x.revokedAt === null) x.revokedAt = at;
     const owner = userPrincipal(person);
-    t.members.push(owner);
+    t.members = [...t.members.filter((p) => !p.startsWith("token:")), owner];
     t.roles = { ...t.roles, [owner]: { role: "owner", label: null, addedAt: at } };
     t.createdBy = person;
     t.plan = to.plan;
@@ -240,8 +264,18 @@ export class MemoryTeamStore implements TeamStore, TeamAdmin {
     const t = this.find(slug);
     if (!t || !isDue(t, now) || t.revision !== revision || t.monitors.length) return "conflict";
     this.tombstone(slug);
+    await this.clearDeletedTeam(slug);
     this.unclaimed -= 1;
+    this.removals.set(slug, now);
     return "removed";
+  }
+
+  async pendingRemovals(): Promise<{ slug: string; deletedAt: number }[]> {
+    return [...this.removals].map(([slug, deletedAt]) => ({ slug, deletedAt }));
+  }
+
+  async removalDone(slug: string): Promise<void> {
+    this.removals.delete(slug);
   }
 
   private memberRecords(t: MemoryTeam): MemberRecord[] {
@@ -431,6 +465,21 @@ export class MemoryTeamStore implements TeamStore, TeamAdmin {
     return this.find(slug)?.channels.find((c) => c.name === name)?.secret ?? null;
   }
 
+  /** Test alert sends per "<slug> <window>": the DynamoDB store's counter items. */
+  readonly testSends = new Map<string, number>();
+
+  async takeTestSend(slug: string, at: number, max: number): Promise<boolean> {
+    const key = `${slug} ${Math.floor(at / TEST_SEND_WINDOW_MS)}`;
+    const n = this.testSends.get(key) ?? 0;
+    if (n >= max) return false;
+    this.testSends.set(key, n + 1);
+    return true;
+  }
+
+  async teamDeleted(slug: string): Promise<boolean> {
+    return this.deleted.has(slug);
+  }
+
   async monitorRoutes(slug: string, monitor: string): Promise<ChannelRoute[] | null> {
     const t = this.find(slug);
     const m = t?.monitors.find((x) => x.name === monitor);
@@ -563,14 +612,19 @@ export class MemoryRejectionStore implements RejectionStore {
 
   async put(
     network: string,
-    state: Pick<RejectionState, "rejections" | "statusVersion">,
+    state: Pick<RejectionState, "rejections" | "statusVersion" | "statusFormat">,
     expectedRev: number,
   ): Promise<number> {
     const rev = this.records.get(network)?.rev ?? 0;
     if (rev !== expectedRev) throw new RejectionConflict(network);
     this.records.set(
       network,
-      clone({ rejections: [...state.rejections], statusVersion: state.statusVersion, rev: rev + 1 }),
+      clone({
+        rejections: [...state.rejections],
+        statusVersion: state.statusVersion,
+        ...(state.statusFormat === undefined ? {} : { statusFormat: state.statusFormat }),
+        rev: rev + 1,
+      }),
     );
     return rev + 1;
   }
@@ -644,6 +698,13 @@ export class MemoryAlertStore implements AlertStore {
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, opts.limit)
       .map((a) => ({ ...a }));
+  }
+
+  async deleteAll(team: string): Promise<number> {
+    const n = (this.alerts.get(team)?.length ?? 0) + (this.last.get(team)?.size ?? 0);
+    this.alerts.delete(team);
+    this.last.delete(team);
+    return n;
   }
 
   async summary(team: string, monitors: string[], now: number): Promise<Map<string, AlertSummary>> {
@@ -793,6 +854,12 @@ export class MemoryBillingStore implements BillingStore {
     return "committed";
   }
 
+  async clearBillingEmail(team: string): Promise<void> {
+    const b = this.teams.billing.get(team);
+    if (!b || b.billingEmail === null) return;
+    this.teams.billing.set(team, { ...b, billingEmail: null, version: b.version + 1 });
+  }
+
   async completeAction(team: string, action: PendingAction): Promise<void> {
     const b = this.teams.billing.get(team);
     if (!b || !b.pendingActions.some((x) => sameAction(x, action))) return;
@@ -856,6 +923,17 @@ export class MemoryFeedbackStore implements FeedbackStore {
     const key = `${record.team}#${feedbackDay(record.createdAt)}`;
     const n = (this.gapDays.get(key) ?? 0) + 1;
     this.gapDays.set(key, n);
+    return n;
+  }
+  async deleteSubmissions(team: string, submittedBy: string | null): Promise<number> {
+    let n = 0;
+    for (let i = this.submissions.length - 1; i >= 0; i--) {
+      const s = this.submissions[i];
+      if (s.team === team && (submittedBy === null || s.submittedBy === submittedBy)) {
+        this.submissions.splice(i, 1);
+        n += 1;
+      }
+    }
     return n;
   }
 }

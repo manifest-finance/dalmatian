@@ -5,10 +5,15 @@
 // for the lookout-skills scenarios. None of this exists in the production
 // handler; it is wired here, at test server construction, only.
 import { randomBytes } from "node:crypto";
+import type { Sinks } from "../../src/alerts/deliver.js";
+import { DiscordClient } from "../../src/alerts/sinks/discord.js";
+import { SlackClient } from "../../src/alerts/sinks/slack.js";
+import { WebhookClient } from "../../src/alerts/sinks/webhook.js";
 import { MemoryApplyQueue, type ApplyQueue } from "../../src/apply-queue.js";
 import { createApp, type ApiRequest, type ApiResponse, type AppDeps, type OAuthMetadata } from "../../src/app.js";
 import { StaticTokenVerifier } from "../../src/auth/static.js";
 import { TeamTokenVerifier } from "../../src/auth/team-token.js";
+import type { IdentityDirectory } from "../../src/auth/workos-users.js";
 import { ChainVerifier, userPrincipal, type TokenVerifier } from "../../src/auth/verifier.js";
 import type { Backtester, BacktestResult } from "../../src/backtest.js";
 import type { StripeClient } from "../../src/billing/stripe.js";
@@ -96,9 +101,24 @@ export interface TestServerOptions {
   stripeWebhook?: StripeWebhook | null;
   /** Default: a MemoryFeedbackNotifier. Null runs the app as a deployment with no feedback topic. */
   feedbackNotifier?: FeedbackNotifier | null;
+  /** AppDeps.directory, for DELETE /v1/me. Default: none, so it answers 503. */
+  directory?: IdentityDirectory | null;
   /** Serves this handler in place of the app, built from the app's own dependencies (test/support/mcp.ts). */
   wrap?: (deps: AppDeps) => Handler;
+  /** The channel clients test alerts are sent with. Default: the real clients over a fetch that always fails. */
+  sinks?: Sinks;
 }
+
+/** No test reaches the network: an unrouted request fails as a DNS failure would. */
+const noNetwork: typeof fetch = async () => {
+  throw new TypeError("fetch failed");
+};
+const noSleep = async () => {};
+const offlineSinks = (): Sinks => ({
+  discord: new DiscordClient(noNetwork, noSleep),
+  slack: new SlackClient(noNetwork, noSleep),
+  webhook: new WebhookClient(noNetwork, noSleep, async () => ["93.184.216.34"]),
+});
 
 export async function startTestServer(opts: TestServerOptions = {}): Promise<TestServer> {
   const stores = new MemoryStores();
@@ -164,6 +184,8 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
     billing: opts.billing ?? null,
     stripeWebhook: opts.stripeWebhook ?? null,
     feedbackNotifier: opts.feedbackNotifier === undefined ? feedback : opts.feedbackNotifier,
+    sinks: opts.sinks ?? offlineSinks(),
+    directory: opts.directory ?? null,
     // Coverage comes from the production "request" log line, so the app needs no test hook.
     logger: {
       ...silentLogger,

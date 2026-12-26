@@ -24,6 +24,9 @@ export type SubscriptionStatus =
 export const LIVE_STATUSES: ReadonlySet<SubscriptionStatus> = new Set(["active", "trialing", "past_due"]);
 export const isLive = (s: SubscriptionStatus | null): boolean => s !== null && LIVE_STATUSES.has(s);
 
+/** "Ended": the two statuses Stripe never moves a subscription out of. Unpaid and paused ones can bill again. */
+export const hasEnded = (status: string | null): boolean => status === "canceled" || status === "incomplete_expired";
+
 /** An attempt row lives this long after it reaches a terminal state (DynamoDB TTL). */
 export const ATTEMPT_TTL_SECONDS = 90 * 24 * 3600;
 
@@ -351,7 +354,9 @@ export function decideSync(input: SyncInput): SyncDecision {
     next.ownerStatus = sub.status;
     next.currentPeriodEnd = sub.currentPeriodEnd;
     next.cancelsAt = sub.cancelsAt;
-    if (sub.billingEmail !== null) next.billingEmail = sub.billingEmail;
+    // The payer's contact, kept only while there is a subscription to contact them about.
+    if (hasEnded(sub.status)) next.billingEmail = null;
+    else if (sub.billingEmail !== null) next.billingEmail = sub.billingEmail;
   };
 
   // 1. S is O.

@@ -5,14 +5,16 @@
 //                 revision (N), monitors (S, JSON of the normalised set),
 //                 channels (M: name -> { type, secret }), secret encrypted.
 //                 Team management adds created_by (S), deleted_at (N, set on delete: the item stays
-//                 as a tombstone with no monitors or channels, so the slug is never reused), members_version (N,
+//                 as a tombstone with no monitors or channels, so the slug is never reused), removal_pending (BOOL, on
+//                 a swept unclaimed team's tombstone while its alerts and tokens may not all be gone), members_version (N,
 //                 advanced by every role change and removal, each conditional on it) and invites_version (N, the
 //                 same for invite creation, which keeps the open-invite cap).
 //                 An unclaimed team (src/domain/unclaimed.ts) is created in one transaction with its sign-up token
 //                 (token item, member item, live_tokens = 1) and the two sign-up counters below, and has claim_by and
 //                 delete_at (N, epoch ms) and no created_by. Its claim removes claim_by and delete_at, sets created_by,
-//                 plan and limit, adds the person's owner member item, advances members_version and counts the team in
-//                 the person's creator item, in one transaction conditional on the plan and on the token being live.
+//                 plan and limit, adds the person's owner member item, advances members_version, counts the team in
+//                 the person's creator item and revokes every live token of the team (live_tokens = 0), in one
+//                 transaction conditional on the plan and on those tokens being live.
 //   Member item   pk=TEAM#<slug> sk=MEMBER#<principal>, gsi1pk=<principal>, gsi1sk=<slug>; role (S), label (S or
 //                 NULL) and added_at (N) once team management writes it. A member with no role is an owner.
 //   Invite item   pk=TEAM#<slug> sk=INVITE#<id>: id, team, role, label, secret_hash, created_by, created_at,
@@ -71,6 +73,9 @@
 //                 day item in one transaction; read only by an operator. A gap (type gap) has no ttl and no day item.
 //   Gap day       pk=FEEDBACK#<slug> sk=GAPDAY#<YYYY-MM-DD>: count (N, gaps that UTC day), ttl (two days after the day
 //                 starts). Added to after the gap is stored, unconditionally; it only bounds email (MAX_GAP_EMAILS_PER_DAY).
+//   Test sends    pk=TESTSEND#<slug> sk=WINDOW#<epoch minute>: count (N, test alerts the team sent in that minute),
+//                 ttl (an hour after the minute ends). Each send adds one on condition that count is under the
+//                 limit (MAX_TEST_SENDS_PER_MINUTE).
 //   One item holds the whole monitor set and its channels, so apply is a single
 //   conditional write on the revision that also requires every channel the new
 //   set names to still exist, and a channel delete is a conditional write that
@@ -189,6 +194,7 @@ import type { EngineStatusFile } from "../engine/status-file.js";
 import {
   BillingManagedError,
   cappedStatus,
+  TEST_SEND_WINDOW_MS,
   versionNumber,
   type BillingStore,
   type FeedbackStore,
@@ -265,6 +271,7 @@ const feedbackItem = (r: FeedbackRecord) => ({
 /** A feedback day counter only matters for its own day; it goes two days after the day starts (epoch seconds). */
 const dayCounterTtl = (day: string) => Math.floor((Date.parse(day) + 2 * DAY) / 1000);
 const SWEEP_CURSOR_SK = "#sweep-cursor";
+const testSendPk = (slug: string) => `TESTSEND#${slug}`;
 
 interface TeamItem {
   pk: string;
@@ -287,6 +294,8 @@ interface TeamItem {
   /** Epoch ms; set only while the team is unclaimed, removed by its claim. */
   claim_by?: number;
   delete_at?: number;
+  /** On the tombstone of a swept unclaimed team while its alerts and tokens may not all be gone. */
+  removal_pending?: true;
 }
 
 interface MemberItem {
@@ -548,13 +557,18 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
     revision: number,
     billingVersion: number,
     actor: Actor,
+    opts: { forget?: boolean; onlyMember?: string } = {},
   ): Promise<"deleted" | "conflict" | "forbidden"> {
     const s = await this.snapshot(slug);
     const team = s.team;
     if (!live(team)) return "conflict";
     if (!isOwner(s.members, actor)) return "forbidden";
+    // Someone who joins after this snapshot advances members_version, which the tombstone is conditional on.
+    if (opts.onlyMember !== undefined && s.members.some((m) => m.principal !== opts.onlyMember)) return "conflict";
     const billing = versionCondition(billingVersion);
     const fence = DynamoTeamStore.liveAt(s.mv);
+    // Account deletion keeps no name or creator on the tombstone: the slug and deleted_at hold it.
+    const forget = opts.forget ? " REMOVE #name, created_by" : "";
     try {
       await transactWithRetry(this.db, this.sleep, {
         TransactItems: [
@@ -564,8 +578,9 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
             Update: {
               TableName: this.table,
               Key: { pk: teamPk(slug), sk: TEAM_SK },
-              UpdateExpression: "SET deleted_at = :at, revision = :next, monitors = :empty, channels = :none",
+              UpdateExpression: `SET deleted_at = :at, revision = :next, monitors = :empty, channels = :none${forget}`,
               ConditionExpression: `${fence.condition} AND revision = :rev AND monitors = :empty`,
+              ...(opts.forget ? { ExpressionAttributeNames: { "#name": "name" } } : {}),
               ExpressionAttributeValues: {
                 ...fence.values,
                 ":at": Date.now(),
@@ -577,8 +592,20 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
             },
           },
           // A subscription or upgrade attempt that moved since the caller checked it moves the billing version.
+          // The tombstone moves it too, so a sync that read the state before it loses its condition, reads again and
+          // finds no team. An account deletion drops the billing email here, as a sync may have written it back.
           // A reservation after this commits is refused by its own check of the tombstone (DynamoBillingStore).
-          { ConditionCheck: { TableName: this.table, Key: { pk: billingPk(slug), sk: BILLING_SK }, ...billing } },
+          billingVersion === 0
+            ? { ConditionCheck: { TableName: this.table, Key: { pk: billingPk(slug), sk: BILLING_SK }, ...billing } }
+            : {
+                Update: {
+                  TableName: this.table,
+                  Key: { pk: billingPk(slug), sk: BILLING_SK },
+                  UpdateExpression: `SET version = :next${opts.forget ? " REMOVE billing_email" : ""}`,
+                  ConditionExpression: billing.ConditionExpression,
+                  ExpressionAttributeValues: { ...billing.ExpressionAttributeValues, ":next": billingVersion + 1 },
+                },
+              },
           ...(team.created_by
             ? [
                 {
@@ -598,33 +625,27 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
       if (lostCondition(e)) return "conflict";
       throw e;
     }
-    await this.removeTeamItems(slug);
     return "deleted";
   }
 
-  /**
-   * After the tombstone, which already hides the team, removes what it held. Team-token rows are revoked by the
-   * caller, which also deletes their member items. A failure here leaves items no read can reach.
-   */
-  private async removeTeamItems(slug: string): Promise<void> {
-    const { memberItems, invites } = await this.read(slug);
-    const keys = [
-      ...memberItems
-        .filter((m) => !String(m.sk).startsWith("MEMBER#token:"))
-        .map((m) => ({ pk: teamPk(slug), sk: m.sk })),
-      ...invites.flatMap((i) => [
-        { pk: teamPk(slug), sk: inviteSk(i.id) },
-        { pk: invitePk(i.id), sk: INVITE_SK },
-      ]),
-    ];
-    for (let i = 0; i < keys.length; i += 25) {
-      let request: Record<string, any> | undefined = {
-        [this.table]: keys.slice(i, i + 25).map((Key) => ({ DeleteRequest: { Key } })),
-      };
-      while (request && Object.keys(request).length) {
-        const r: any = await this.db.send(new BatchWriteCommand({ RequestItems: request }));
-        request = r.UnprocessedItems;
-      }
+  async deletedTeams(principal: string, slugs: string[] = []): Promise<string[]> {
+    const found = new Set([...(await this.slugsOf([principal])), ...slugs]);
+    return (await this.teamItems([...found])).filter((t) => t.deleted_at !== undefined).map((t) => t.slug);
+  }
+
+  async clearDeletedTeam(slug: string, last?: string): Promise<void> {
+    const { team, memberItems, invites } = await this.read(slug);
+    if (team !== null && !live(team)) {
+      const remove = (keys: Record<string, unknown>[]) => deleteKeys(this.db, this.sleep, this.table, keys);
+      // The lookup goes before the invite it belongs to, so a retry still finds what is left of the pair.
+      await remove(invites.map((i) => ({ pk: invitePk(i.id), sk: INVITE_SK })));
+      await remove(invites.map((i) => ({ pk: teamPk(slug), sk: inviteSk(i.id) })));
+      // Team tokens are not members here: revoking a token deletes its member item, and listTokens finds the
+      // tokens still to revoke by those items.
+      const members = memberItems.map((m) => String(m.sk)).filter((sk) => !sk.startsWith("MEMBER#token:"));
+      const mine = last === undefined ? [] : members.filter((sk) => sk === memberSk(last));
+      await remove(members.filter((sk) => !mine.includes(sk)).map((sk) => ({ pk: teamPk(slug), sk })));
+      await remove(mine.map((sk) => ({ pk: teamPk(slug), sk })));
     }
   }
 
@@ -728,8 +749,13 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
     // A key must stay within DynamoDB's limits; no real token has another shape.
     if (!TOKEN_ID.test(tokenId)) return "not_found";
     const owner = userPrincipal(person);
+    const tokenPrefix = memberSk(tokenPrincipal(""));
     for (let attempt = 1; ; attempt++) {
       const b = await this.billingOf(slug);
+      // Every live token of the team. Sign-up gives it one, and only a person can issue more, so there is one; up to 47
+      // fit in the transaction beside the five other writes (two writes each, 100 in all).
+      const tokens = (await this.queryPrefix(slug, tokenPrefix)).map((i) => String(i.sk).slice(tokenPrefix.length));
+      if (!tokens.includes(tokenId)) return "not_found";
       try {
         await transactWithRetry(this.db, this.sleep, {
           TransactItems: [
@@ -738,10 +764,12 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
                 TableName: this.table,
                 Key: { pk: teamPk(slug), sk: TEAM_SK },
                 UpdateExpression:
-                  "SET #plan = :plan, #limit = :limit, created_by = :person, " +
+                  "SET #plan = :plan, #limit = :limit, created_by = :person, live_tokens = :zero, " +
                   "members_version = if_not_exists(members_version, :zero) + :one REMOVE claim_by, delete_at",
-                // Before delete_at, so a claim cannot commit after the sweep has listed the team.
-                ConditionExpression: "attribute_not_exists(deleted_at) AND #plan = :unclaimed AND delete_at > :at",
+                // Before delete_at, so a claim cannot commit after the sweep has listed the team. With exactly the live
+                // tokens read above, so none issued since is left out.
+                ConditionExpression:
+                  "attribute_not_exists(deleted_at) AND #plan = :unclaimed AND delete_at > :at AND live_tokens = :live",
                 ExpressionAttributeNames: { "#plan": "plan", "#limit": "limit" },
                 ExpressionAttributeValues: {
                   ":plan": to.plan,
@@ -751,6 +779,7 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
                   ":one": 1,
                   ":unclaimed": UNCLAIMED_PLAN.id,
                   ":at": at,
+                  ":live": tokens.length,
                 },
               },
             },
@@ -769,16 +798,6 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
               },
             },
             {
-              // Read in the transaction, so a revocation that commits first refuses the claim.
-              ConditionCheck: {
-                TableName: this.table,
-                Key: { pk: tokenPk(tokenId), sk: TOKEN_SK },
-                ConditionExpression: "attribute_exists(pk) AND #team = :team AND attribute_not_exists(revoked_at)",
-                ExpressionAttributeNames: { "#team": "team" },
-                ExpressionAttributeValues: { ":team": slug },
-              },
-            },
-            {
               Update: {
                 TableName: this.table,
                 Key: { pk: creatorPk(person), sk: CREATOR_SK },
@@ -789,15 +808,17 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
             },
             this.unclaimedCountDown(),
             this.billingGuard({ slug, ...to }, b),
+            // Conditional on each token being live, so a revocation that commits first refuses the claim.
+            ...tokens.flatMap((id) => revokeTokenWrites(this.table, slug, id, at)),
           ],
         });
         return "claimed";
       } catch (e) {
         const failed = cancellationReasons(e).map((r) => r.Code === "ConditionalCheckFailed");
-        if (failed[0] || failed[2]) return "not_found";
-        if (failed[3]) return "limit";
+        if (failed[0] || failed.slice(5).some(Boolean)) return "not_found";
+        if (failed[2]) return "limit";
         // The billing version moved since it was read: read it again, as putTeam does.
-        if (attempt < TX_CONFLICT_ATTEMPTS && failed[5]) continue;
+        if (attempt < TX_CONFLICT_ATTEMPTS && failed[4]) continue;
         throw e;
       }
     }
@@ -835,7 +856,7 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
               TableName: this.table,
               Key: { pk: teamPk(slug), sk: TEAM_SK },
               UpdateExpression:
-                "SET deleted_at = :now, revision = :next, monitors = :empty, channels = :none REMOVE claim_by, delete_at",
+                "SET deleted_at = :now, revision = :next, monitors = :empty, channels = :none, removal_pending = :true REMOVE claim_by, delete_at",
               ConditionExpression: `attribute_not_exists(deleted_at) AND #plan = :unclaimed AND ${DUE} AND revision = :rev AND monitors = :empty`,
               ExpressionAttributeNames: { "#plan": "plan" },
               ExpressionAttributeValues: {
@@ -844,6 +865,7 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
                 ":rev": revision,
                 ":empty": "[]",
                 ":none": {},
+                ":true": true,
                 ":unclaimed": UNCLAIMED_PLAN.id,
               },
             },
@@ -855,8 +877,40 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
       if (cancellationReasons(e)[0]?.Code === "ConditionalCheckFailed") return "conflict";
       throw e;
     }
-    await this.removeTeamItems(slug);
+    await this.clearDeletedTeam(slug);
     return "removed";
+  }
+
+  async pendingRemovals(): Promise<{ slug: string; deletedAt: number }[]> {
+    // shortcut: a filtered scan, as dueUnclaimed.
+    const found: { slug: string; deletedAt: number }[] = [];
+    let start: Record<string, any> | undefined;
+    do {
+      const r = await this.db.send(
+        new ScanCommand({
+          TableName: this.table,
+          FilterExpression: "sk = :team AND attribute_exists(removal_pending)",
+          ExpressionAttributeValues: { ":team": TEAM_SK },
+          ProjectionExpression: "slug, deleted_at",
+          ConsistentRead: true,
+          ExclusiveStartKey: start,
+        }),
+      );
+      for (const i of r.Items ?? []) found.push({ slug: i.slug, deletedAt: i.deleted_at });
+      start = r.LastEvaluatedKey;
+    } while (start);
+    return found;
+  }
+
+  async removalDone(slug: string): Promise<void> {
+    await this.db.send(
+      new UpdateCommand({
+        TableName: this.table,
+        Key: { pk: teamPk(slug), sk: TEAM_SK },
+        UpdateExpression: "REMOVE removal_pending",
+        ConditionExpression: "attribute_exists(deleted_at)",
+      }),
+    );
   }
 
   async members(slug: string): Promise<MemberRecord[]> {
@@ -1255,6 +1309,15 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
   }
 
   async listTeams(principals: string[]): Promise<Team[]> {
+    const items = await this.teamItems([...(await this.slugsOf(principals))]);
+    return items
+      .filter(live)
+      .map(toTeam)
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  /** The slugs of the teams that hold a member item of any of the principals, deleted ones included. */
+  private async slugsOf(principals: string[]): Promise<Set<string>> {
     const slugs = new Set<string>();
     for (const p of principals) {
       let start: Record<string, any> | undefined;
@@ -1272,20 +1335,24 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
         start = r.LastEvaluatedKey;
       } while (start);
     }
-    const teams: Team[] = [];
-    const keys = [...slugs].map((s) => ({ pk: teamPk(s), sk: TEAM_SK }));
+    return slugs;
+  }
+
+  /** The team items at the slugs, tombstones included, read consistently, in no order. */
+  private async teamItems(slugs: string[]): Promise<TeamItem[]> {
+    const items: TeamItem[] = [];
+    const keys = slugs.map((s) => ({ pk: teamPk(s), sk: TEAM_SK }));
     for (let i = 0; i < keys.length; i += 100) {
       let request: Record<string, any> | undefined = {
         [this.table]: { Keys: keys.slice(i, i + 100), ConsistentRead: true },
       };
       while (request && Object.keys(request).length) {
         const r: any = await this.db.send(new BatchGetCommand({ RequestItems: request }));
-        for (const item of r.Responses?.[this.table] ?? [])
-          if (live(item as TeamItem)) teams.push(toTeam(item as TeamItem));
+        items.push(...((r.Responses?.[this.table] ?? []) as TeamItem[]));
         request = r.UnprocessedKeys;
       }
     }
-    return teams.sort((a, b) => a.slug.localeCompare(b.slug));
+    return items;
   }
 
   async getTeam(slug: string, principals: string[]): Promise<Team | null> {
@@ -1352,6 +1419,36 @@ export class DynamoTeamStore implements TeamStore, TeamAdmin {
   async channelSecret(slug: string, name: string): Promise<string | null> {
     const item = await this.teamItem(slug);
     return item && Object.hasOwn(item.channels ?? {}, name) ? item.channels[name].secret : null;
+  }
+
+  async takeTestSend(slug: string, at: number, max: number): Promise<boolean> {
+    const window = Math.floor(at / TEST_SEND_WINDOW_MS);
+    try {
+      await this.db.send(
+        new UpdateCommand({
+          TableName: this.table,
+          Key: { pk: testSendPk(slug), sk: `WINDOW#${window}` },
+          UpdateExpression: "ADD #n :one SET #ttl = :ttl",
+          ConditionExpression: "attribute_not_exists(#n) OR #n < :max",
+          ExpressionAttributeNames: { "#n": "count", "#ttl": "ttl" },
+          // Kept one hour past its window, then left to the table's TTL.
+          ExpressionAttributeValues: {
+            ":one": 1,
+            ":max": max,
+            ":ttl": Math.floor(((window + 1) * TEST_SEND_WINDOW_MS + 3600_000) / 1000),
+          },
+        }),
+      );
+      return true;
+    } catch (e) {
+      if (e instanceof ConditionalCheckFailedException) return false;
+      throw e;
+    }
+  }
+
+  async teamDeleted(slug: string): Promise<boolean> {
+    const item = await this.teamItem(slug);
+    return item !== null && !live(item);
   }
 
   async monitorRoutes(slug: string, monitor: string): Promise<ChannelRoute[] | null> {
@@ -1699,6 +1796,7 @@ export class DynamoCompileStatusStore implements CompileStatusStore {
       errors: JSON.parse(String(r.Item.errors ?? "[]")) as CompileStatusError[],
       omitted: JSON.parse(String(r.Item.omitted ?? "[]")) as string[],
       teamWide: r.Item.team_wide === true,
+      ...(typeof r.Item.compiled_at === "string" ? { compiledAt: r.Item.compiled_at } : {}),
     };
   }
 
@@ -1794,6 +1892,7 @@ export class DynamoCompileStatusStore implements CompileStatusStore {
       errors: JSON.stringify(s.errors),
       omitted: JSON.stringify(s.omitted ?? []),
       team_wide: s.teamWide === true,
+      ...(s.compiledAt === undefined ? {} : { compiled_at: s.compiledAt }),
     };
   }
 
@@ -1839,13 +1938,14 @@ export class DynamoRejectionStore implements RejectionStore {
     return {
       rejections: JSON.parse(String(r.Item.rejections ?? "[]")) as EngineRejection[],
       statusVersion: typeof r.Item.status_version === "string" ? r.Item.status_version : null,
+      ...(typeof r.Item.status_format === "number" ? { statusFormat: r.Item.status_format } : {}),
       rev: Number(r.Item.rev ?? 0),
     };
   }
 
   async put(
     network: string,
-    state: Pick<RejectionState, "rejections" | "statusVersion">,
+    state: Pick<RejectionState, "rejections" | "statusVersion" | "statusFormat">,
     expectedRev: number,
   ): Promise<number> {
     try {
@@ -1857,6 +1957,7 @@ export class DynamoRejectionStore implements RejectionStore {
             sk: REJECTIONS_SK,
             rejections: JSON.stringify(state.rejections),
             ...(state.statusVersion === null ? {} : { status_version: state.statusVersion }),
+            ...(state.statusFormat === undefined ? {} : { status_format: state.statusFormat }),
             rev: expectedRev + 1,
           },
           ...(expectedRev === 0
@@ -2019,6 +2120,7 @@ export class DynamoAlertStore implements AlertStore {
   constructor(
     private readonly db: DynamoDBDocumentClient,
     private readonly table: string,
+    private readonly sleep: (ms: number) => Promise<void> = realSleep,
   ) {}
 
   /**
@@ -2186,6 +2288,28 @@ export class DynamoAlertStore implements AlertStore {
     quiet.forEach((m, i) => (out.get(m)!.lastAlertAt = laterDate(kept[i][0]?.at, stored.get(m))));
     return out;
   }
+
+  async deleteAll(team: string, stop: () => boolean = () => false): Promise<number> {
+    // No lower bound on the time, unlike every read: an expired alert is still an item until the TTL deletes it.
+    let n = 0;
+    for (const partition of [team, lastAlertsPk(team)]) {
+      if (n > 0 && stop()) break;
+      n += await deleteQueried(
+        this.db,
+        this.sleep,
+        this.table,
+        {
+          KeyConditionExpression: "team = :t",
+          ExpressionAttributeValues: { ":t": partition },
+          ProjectionExpression: "team, sk",
+        },
+        (i) => ({ team: i.team, sk: i.sk }),
+        undefined,
+        stop,
+      );
+    }
+    return n;
+  }
 }
 
 const TOKEN_SK = "TOKEN";
@@ -2223,6 +2347,21 @@ const tokenItem = (t: TokenRecord): TokenItem => ({
   created_at: t.createdAt,
   expires_at: t.expiresAt,
 });
+
+/** The two writes that revoke a team's live token; the transaction they join also lowers the team's live_tokens. */
+const revokeTokenWrites = (table: string, team: string, id: string, at: number) => [
+  {
+    Update: {
+      TableName: table,
+      Key: { pk: tokenPk(id), sk: TOKEN_SK },
+      UpdateExpression: "SET revoked_at = :at",
+      ConditionExpression: "attribute_exists(pk) AND #team = :team AND attribute_not_exists(revoked_at)",
+      ExpressionAttributeNames: { "#team": "team" },
+      ExpressionAttributeValues: { ":at": at, ":team": team },
+    },
+  },
+  { Delete: { TableName: table, Key: { pk: teamPk(team), sk: memberSk(tokenPrincipal(id)) } } },
+];
 
 /** Attempts for a transaction that DynamoDB cancels for a conflict with another write on the same item. */
 export const TX_CONFLICT_ATTEMPTS = 5;
@@ -2375,17 +2514,7 @@ export class DynamoTokenStore implements TokenStore {
     try {
       await transactWithRetry(this.db, this.sleep, {
         TransactItems: [
-          {
-            Update: {
-              TableName: this.table,
-              Key: { pk: tokenPk(id), sk: TOKEN_SK },
-              UpdateExpression: "SET revoked_at = :at",
-              ConditionExpression: "attribute_exists(pk) AND #team = :team AND attribute_not_exists(revoked_at)",
-              ExpressionAttributeNames: { "#team": "team" },
-              ExpressionAttributeValues: { ":at": at, ":team": team },
-            },
-          },
-          { Delete: { TableName: this.table, Key: { pk: teamPk(team), sk: memberSk(tokenPrincipal(id)) } } },
+          ...revokeTokenWrites(this.table, team, id, at),
           {
             Update: {
               TableName: this.table,
@@ -2527,6 +2656,65 @@ const CLEANUP_FIELDS: Record<keyof CleanupPatch, string> = {
   reopenedAt: "reopened_at",
 };
 
+/** How many times deleteKeys sends a batch's unprocessed keys, and the first backoff cap between sends. */
+const BATCH_DELETE_ATTEMPTS = 8;
+const BATCH_DELETE_BASE_DELAY_MS = 50;
+
+/**
+ * Deletes the keys, 25 to a batch and one batch after the other, sending unprocessed keys again after a jittered,
+ * doubling wait, up to BATCH_DELETE_ATTEMPTS sends a batch. Throws when keys are still unprocessed after the last.
+ */
+async function deleteKeys(
+  db: DynamoDBDocumentClient,
+  sleep: (ms: number) => Promise<void>,
+  table: string,
+  keys: Record<string, unknown>[],
+): Promise<void> {
+  for (let i = 0; i < keys.length; i += 25) {
+    let request: Record<string, any> | undefined = {
+      [table]: keys.slice(i, i + 25).map((Key) => ({ DeleteRequest: { Key } })),
+    };
+    for (let attempt = 1; request && Object.keys(request).length; attempt++) {
+      if (attempt > BATCH_DELETE_ATTEMPTS) {
+        throw new Error(`${table}: keys still unprocessed after ${BATCH_DELETE_ATTEMPTS} batch deletes`);
+      }
+      if (attempt > 1) {
+        const cap = BATCH_DELETE_BASE_DELAY_MS * 2 ** (attempt - 2);
+        await sleep(cap / 2 + Math.random() * (cap / 2));
+      }
+      const w: any = await db.send(new BatchWriteCommand({ RequestItems: request }));
+      request = w.UnprocessedItems;
+    }
+  }
+}
+
+/**
+ * Deletes every item a query finds that `keep` does not keep, page by page, through deleteKeys. Returns how many. A
+ * failure partway leaves the rest for a repeat, which finds only what is left, and so does `stop`, asked after a page.
+ */
+async function deleteQueried(
+  db: DynamoDBDocumentClient,
+  sleep: (ms: number) => Promise<void>,
+  table: string,
+  input: Omit<QueryCommandInput, "TableName" | "ExclusiveStartKey">,
+  keyOf: (item: Record<string, any>) => Record<string, unknown>,
+  keep: (item: Record<string, any>) => boolean = () => false,
+  stop: () => boolean = () => false,
+): Promise<number> {
+  let n = 0;
+  let start: Record<string, any> | undefined;
+  do {
+    const r = await db.send(
+      new QueryCommand({ ...input, TableName: table, ExclusiveStartKey: start, ConsistentRead: true }),
+    );
+    const keys = (r.Items ?? []).filter((i) => !keep(i)).map(keyOf);
+    await deleteKeys(db, sleep, table, keys);
+    n += keys.length;
+    start = r.LastEvaluatedKey;
+  } while (start && !stop());
+  return n;
+}
+
 /** The condition that the billing item is still at `version` (absent, for version 0). */
 const versionCondition = (version: number) =>
   version === 0
@@ -2561,7 +2749,7 @@ export class DynamoBillingStore implements BillingStore {
             Get: {
               TableName: this.table,
               Key: { pk: teamPk(team), sk: TEAM_SK },
-              ProjectionExpression: "#plan, #limit",
+              ProjectionExpression: "#plan, #limit, deleted_at",
               ExpressionAttributeNames: { "#plan": "plan", "#limit": "limit" },
             },
           },
@@ -2569,9 +2757,13 @@ export class DynamoBillingStore implements BillingStore {
       }),
     );
     const [b, t] = (r.Responses ?? []).map((x) => x?.Item);
+    // A tombstone is no team: a sync for a deleted team (a cancellation webhook after DELETE /v1/me) changes nothing.
     return {
       billing: b ? toBilling(b) : emptyBilling(team),
-      team: t ? { plan: String(t.plan), limit: (t.limit as number | null | undefined) ?? null } : null,
+      team:
+        t && t.deleted_at === undefined
+          ? { plan: String(t.plan), limit: (t.limit as number | null | undefined) ?? null }
+          : null,
     };
   }
 
@@ -2606,6 +2798,29 @@ export class DynamoBillingStore implements BillingStore {
         return customerId;
       } catch (e) {
         // Another write moved the version or stored a Customer first: read again.
+        if (!(e instanceof ConditionalCheckFailedException) || attempt >= TX_CONFLICT_ATTEMPTS) throw e;
+      }
+    }
+  }
+
+  async clearBillingEmail(team: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      const b = await this.get(team);
+      if (b.version === 0 || b.billingEmail === null) return;
+      const cond = versionCondition(b.version);
+      try {
+        await this.db.send(
+          new UpdateCommand({
+            TableName: this.table,
+            Key: { pk: billingPk(team), sk: BILLING_SK },
+            UpdateExpression: "REMOVE billing_email SET version = :next",
+            ConditionExpression: cond.ConditionExpression,
+            ExpressionAttributeValues: { ...cond.ExpressionAttributeValues, ":next": b.version + 1 },
+          }),
+        );
+        return;
+      } catch (e) {
+        // Another write moved the version: read again.
         if (!(e instanceof ConditionalCheckFailedException) || attempt >= TX_CONFLICT_ATTEMPTS) throw e;
       }
     }
@@ -2755,7 +2970,8 @@ export class DynamoBillingStore implements BillingStore {
           TableName: this.table,
           Key: { pk: teamPk(team), sk: TEAM_SK },
           UpdateExpression: "SET #plan = :plan, #limit = :limit",
-          ConditionExpression: "attribute_exists(pk)",
+          // Never onto a tombstone: the sync then reads again and finds no team.
+          ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(deleted_at)",
           ExpressionAttributeNames: { "#plan": "plan", "#limit": "limit" },
           ExpressionAttributeValues: { ":plan": plan.plan, ":limit": plan.limit },
         },
@@ -2968,6 +3184,21 @@ export class DynamoFeedbackStore implements FeedbackStore {
     } catch (e) {
       return { failed: e };
     }
+  }
+
+  async deleteSubmissions(team: string, submittedBy: string | null): Promise<number> {
+    return deleteQueried(
+      this.db,
+      this.sleep,
+      this.table,
+      {
+        KeyConditionExpression: "pk = :pk AND begins_with(sk, :s)",
+        ExpressionAttributeValues: { ":pk": feedbackPk(team), ":s": "SUBMISSION#" },
+        ProjectionExpression: "pk, sk, submitted_by",
+      },
+      (i) => ({ pk: i.pk, sk: i.sk }),
+      (i) => submittedBy !== null && i.submitted_by !== submittedBy,
+    );
   }
 }
 

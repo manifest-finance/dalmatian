@@ -3,12 +3,19 @@
 // Gateway. The routes and their checks follow the mock (lookout-skills
 // mock/server.ts) in the same order, so the mock's contract tests apply.
 import { createHash, randomBytes } from "node:crypto";
+import type { Sinks } from "./alerts/deliver.js";
+import { DiscordClient } from "./alerts/sinks/discord.js";
+import { SlackClient } from "./alerts/sinks/slack.js";
+import { WebhookClient } from "./alerts/sinks/webhook.js";
+import { sendTestAlert } from "./alerts/test-alert.js";
 import { applyMessages, type ApplyQueue } from "./apply-queue.js";
 import { userPrincipal, type Identity, type TokenVerifier } from "./auth/verifier.js";
 import type { Backtester } from "./backtest.js";
 import { Catalogue, plansCacheControl } from "./billing/catalogue.js";
+import { endTeamSubscriptions, readTeamSubscriptions, type TeamSubscriptions } from "./billing/close.js";
 import type { StripeClient } from "./billing/stripe.js";
-import { subscriptionView, upgradeView, Upgrades } from "./billing/upgrade.js";
+import { REQUEST_BUDGET_MS, subscriptionView, upgradeView, Upgrades } from "./billing/upgrade.js";
+import { WORKOS_USER_ID, type IdentityDirectory } from "./auth/workos-users.js";
 import { createBillingSync, type StripeWebhook } from "./billing/webhook.js";
 import { compile, COMPILED_CHECKS, errorsForTeam, type CompileErrorCode } from "./compiler/index.js";
 import { assertMatchesContract } from "./contract/openapi.js";
@@ -24,6 +31,7 @@ import {
 import { diff, listKey, normalise, UnplannableList, validate, type FieldError } from "./domain/monitors.js";
 import { personalSlug, personalTeam } from "./domain/personal.js";
 import {
+  parseAccountDeleteBody,
   parseApplyBody,
   parseChannelBody,
   parseInviteAcceptBody,
@@ -31,8 +39,10 @@ import {
   parseMemberUpdateBody,
   parsePlanBody,
   parseTeamCreateBody,
+  parseTeamDeleteBody,
   parseTeamUpdateBody,
   parseClaimBody,
+  parseChannelTestBody,
   parseTokenBody,
   parseUpgradeBody,
 } from "./domain/requests.js";
@@ -53,11 +63,12 @@ import {
   type Actor,
   type Role,
 } from "./domain/teams.js";
-import { isLive, isTerminal } from "./domain/billing.js";
+import { hasEnded, isLive, isTerminal, type BillingRecord } from "./domain/billing.js";
 import { PERSONAL_PLAN } from "./domain/plans.js";
 import {
   isExpired,
   isUnclaimed,
+  claimedNext,
   newUnclaimedTeam,
   DEFAULT_SIGNUP_WINDOW_MS,
   DEFAULT_SIGNUPS_PER_ADDRESS,
@@ -78,7 +89,7 @@ import {
   tokenView,
 } from "./domain/tokens.js";
 import type { Monitor, Team } from "./domain/types.js";
-import { DEFAULT_ENGINE_STALE_SECONDS, engineHealth, engineMonitorProblem } from "./engine/health.js";
+import { DEFAULT_ENGINE_STALE_SECONDS, engineBehind, engineHealth, engineMonitorProblem } from "./engine/health.js";
 import { ApiError, errorBody, STATUS } from "./errors.js";
 import {
   indexDocument,
@@ -88,6 +99,7 @@ import {
   PUBLIC_CACHE_CONTROL,
   type PublicInfo,
 } from "./public.js";
+import { finishDeletion } from "./team-deletion.js";
 import { sharedFunctionWrites, unindexed } from "./shared-functions.js";
 import { lastGapEmailNote, notifyFailure, type FeedbackNotifier } from "./feedback/notify.js";
 import { bestEffort } from "./best-effort.js";
@@ -95,7 +107,7 @@ import { warn, type Logger } from "./log.js";
 import { noGauge, type Gauge } from "./metrics.js";
 import { statusClass, usageLabels, type Principal } from "./usage/labels.js";
 import type { SecretCipher } from "./secrets/cipher.js";
-import { type Stores } from "./store/types.js";
+import { TEST_SEND_WINDOW_MS, type Stores } from "./store/types.js";
 
 const COMPILE_FIELD: Record<CompileErrorCode, string> = {
   invalid_team: "",
@@ -235,6 +247,13 @@ export interface AppDeps {
    * topic: submissions are then stored and logged, and reach no one until the topic exists.
    */
   feedbackNotifier?: FeedbackNotifier | null;
+  /** The channel clients POST /channels/{name}/test sends with. Default: the router's own, made on first use. */
+  sinks?: Sinks;
+  /**
+   * Where DELETE /v1/me deletes the sign-in identity. Absent or null when the deployment has no WorkOS API
+   * key: the route then answers 503 before writing anything.
+   */
+  directory?: IdentityDirectory | null;
   logger: Logger;
   now?: () => number;
   /**
@@ -257,6 +276,8 @@ const METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT", "PATCH", "DE
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 export const MAX_ALERTS = 1000;
+/** Test alerts a team may send per minute (TEST_SEND_WINDOW_MS), over all its channels. */
+export const MAX_TEST_SENDS_PER_MINUTE = 5;
 /** The longest an apply waits for the last-alert dates of the monitors it deleted or created to go. */
 const FORGET_WAIT_MS = 2000;
 const DAY = 24 * 3600_000;
@@ -297,7 +318,11 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
   const gauge = deps.gauge ?? noGauge;
   const inProcess = deps.inProcess ?? false;
   const engineStaleSeconds = deps.engineStaleSeconds ?? DEFAULT_ENGINE_STALE_SECONDS;
+  let sinks = deps.sinks;
+  const channelSinks = (): Sinks =>
+    (sinks ??= { discord: new DiscordClient(), slack: new SlackClient(), webhook: new WebhookClient() });
   const schema = schemaDocument(deps.networks);
+  const billingSync = createBillingSync({ store: stores.billing, logger, now });
   const upgrades = new Upgrades({
     store: stores.billing,
     stripe: deps.billing?.stripe ?? null,
@@ -305,7 +330,7 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     checkoutPaused: deps.billing?.checkoutPaused ?? false,
     logger,
     now,
-    sync: createBillingSync({ store: stores.billing, logger, now }).syncFlow,
+    sync: billingSync.syncFlow,
   });
   // Prices are read only where POST /upgrade could use them: a Stripe client and a return URL, as Upgrades requires.
   const catalogue = new Catalogue({
@@ -483,6 +508,307 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     };
   });
 
+  /**
+   * Why a team cannot be deleted now, or null: monitors still alerting, a live subscription, or an upgrade still
+   * settling. With `cancelling` (the caller asks Stripe about the subscriptions itself) a live subscription is not a
+   * problem. The billing record read is returned too: the store deletes only at its version, so a change after this
+   * check is caught.
+   */
+  const deletionBlocker = async (t: Team, opts: { cancelling?: boolean } = {}) => {
+    const billing = await stores.billing.get(t.slug);
+    const current = billing.currentAttemptId ? await stores.billing.getAttempt(t.slug, billing.currentAttemptId) : null;
+    const liveSubscription = billing.ownerSubscriptionId !== null && isLive(billing.ownerStatus);
+    const problem = t.monitors.length
+      ? `the team has ${t.monitors.length} monitor(s); prune them first`
+      : liveSubscription && !opts.cancelling
+        ? "the team has a live subscription; cancel it in the billing portal first"
+        : current && !isTerminal(current.state)
+          ? "an upgrade is in progress; let it finish first (dalmatian upgrade status)"
+          : null;
+    return { billing, problem };
+  };
+
+  /** Account deletion refuses a team someone else has joined since its checks: a 500, and a retry checks again. */
+  const assertOnlyMember = async (slug: string, me: string) => {
+    if ((await stores.teams.members(slug)).some((m) => m.principal !== me)) {
+      throw new Error(`team ${slug} gained a member while the account was being closed`);
+    }
+  };
+
+  /** Stripe for a deletion, within one request's budget; 503 on a deployment without billing. */
+  const deletionStripe = () => {
+    if (!deps.billing) {
+      throw new ApiError("internal", "billing is not configured on this deployment", undefined, { status: 503 });
+    }
+    return deps.billing.stripe.bounded(REQUEST_BUDGET_MS);
+  };
+
+  /**
+   * What Stripe itself still holds for each of these teams, whatever status is recorded here. Read before a deletion
+   * writes anything: when Stripe cannot answer, it is a 503 and nothing is deleted.
+   */
+  const readSubscriptions = async (what: string, stripe: StripeClient, billed: BillingRecord[]) => {
+    const subscriptions: TeamSubscriptions[] = [];
+    try {
+      for (const b of billed) subscriptions.push(await readTeamSubscriptions(stripe, b));
+    } catch (e) {
+      logger.error(`${what}: Stripe could not say what still bills`, { detail: (e as Error).message });
+      throw new ApiError("internal", "the subscriptions could not be read; nothing was deleted, try again", undefined, {
+        status: 503,
+      });
+    }
+    return subscriptions;
+  };
+
+  /**
+   * Runs a team being deleted's queued Stripe follow-ups (pendingActions), for example the cancel of a superseded
+   * unpaid or paused subscription. Each is idempotent, so a retry runs whatever is still queued again. A failure is a
+   * plain error (500); a deployment without billing cannot run them (503).
+   */
+  const runPendingActions = async (slug: string) => {
+    const ran = await billingSync.runPendingActions(deletionStripe(), slug);
+    if (ran) logger.info("team deletion: ran queued billing actions", { team: slug, actions: ran });
+  };
+
+  /**
+   * Deletes what is left once the tombstone hides a team (src/team-deletion.ts), the acting person's membership last:
+   * until then deletedTeams names the team to that person, so sending the same request again finishes a deletion that
+   * failed here.
+   */
+  const finish = (slug: string, me: string) => finishDeletion(stores, slug, { at: now(), last: me });
+
+  /**
+   * Tombstones a team at the revision and billing version its checks read, reading and checking again up to three
+   * times when either moves, then removes what it held (finish).
+   *
+   * With `onlyMember` (account deletion), the team must still have that person as its only member, also at the moment
+   * the tombstone is written, a team that is not theirs any more is left alone, and every refusal is a plain error, a 500 the client sends
+   * again: a Stripe cancel or another team's history may already be gone, so a 409 would wrongly read as "nothing
+   * written". `forget` drops the tombstone's name and creator.
+   *
+   * With `endBilling` (a team deleted by its owner), the recorded billing status decides nothing: once nothing else
+   * stands in the way, endBilling asks Stripe, and refuses by throwing or ends what it finds. True means it wrote, so
+   * every check runs again: the tombstone is written only at a billing version for which Stripe held nothing open.
+   *
+   * The team's queued Stripe follow-ups (billing pendingActions) run first, since a tombstone is never synced again:
+   * the tombstone is written only at a billing version with none queued. A failed action is a 500 with nothing more
+   * written, and stays queued for the retry.
+   */
+  const deleteTeamAt = async (
+    slug: string,
+    actor: Actor,
+    opts: { forget?: boolean; onlyMember?: string; endBilling?: (billing: BillingRecord) => Promise<boolean> },
+  ) => {
+    const { endBilling, ...how } = opts;
+    const closing = opts.onlyMember;
+    // Ending the subscriptions and running the queue each take a pass of their own there.
+    const passes = endBilling ? 5 : 3;
+    for (let attempt = 1; ; attempt++) {
+      const t = await stores.teams.getTeam(slug, closing ? [closing] : [...actor.principals]);
+      if (!t) {
+        if (closing) return;
+        throw new ApiError("not_found", "team not found");
+      }
+      if (closing) await assertOnlyMember(slug, closing);
+      let { billing, problem } = await deletionBlocker(t, { cancelling: endBilling !== undefined });
+      if (problem) {
+        if (closing) throw new Error(`team ${slug} changed while the account was being closed: ${problem}`);
+        throw new ApiError("team_not_empty", problem);
+      }
+      if (endBilling && (await endBilling(billing))) {
+        if (attempt >= passes) throw new Error(`team ${slug} kept changing during delete`);
+        continue;
+      }
+      if (billing.pendingActions.length) {
+        await runPendingActions(slug);
+        // Completing them moved the billing version; the tombstone is written at the version read after them, and with
+        // endBilling only once Stripe has been asked again.
+        ({ billing, problem } = await deletionBlocker(t));
+        if (problem || billing.pendingActions.length || endBilling) {
+          if (attempt >= passes) throw new Error(`team ${slug} kept changing during delete`);
+          continue;
+        }
+      }
+      const r = await stores.teams.deleteTeam(slug, t.revision, billing.version, actor, how);
+      if (r === "forbidden") {
+        // For account deletion, only if the person lost ownership since the checks.
+        if (closing) throw new Error(`the closing person no longer owns team ${slug}`);
+        throw notOwner("delete the team");
+      }
+      if (r === "deleted") break;
+      if (attempt >= passes) throw new Error(`team ${slug} kept changing during delete`);
+    }
+    await finish(slug, actor.user);
+  };
+
+  // Account deletion. Every refusal comes before any write. The writes then go: Stripe first, so no paid
+  // plan outlives the account; then, team by team, the alert history, feedback and billing email before the
+  // tombstone, so a retry after a failure still finds the team; then the memberships the person leaves; and the
+  // sign-in identity last, so a failure anywhere earlier leaves a person who can sign in and send the request again.
+  // A refusal after the first write is a plain error (500): the client sends the same request again.
+  route("DELETE", "/v1/me", true, async (c) => {
+    personOnly(c, "close an account");
+    const id = c.identity!;
+    const body = parseAccountDeleteBody(c.body);
+    const personal = personalSlug(id.id);
+    if (body.confirm !== personal) {
+      throw new ApiError(
+        "confirmation_required",
+        `to close the account, send confirm with your personal team's slug, ${personal}`,
+      );
+    }
+    const me = userPrincipal(id.id);
+    const actor = actorOf(c);
+
+    // Only the person's own memberships: a team reached through an organization is not theirs to delete or leave.
+    const teams = (await stores.teams.listTeams([me])).filter((t) => !isExpired(t, now()));
+    // The membership listing is eventually consistent: a personal team stored seconds ago may not be in it yet. Read
+    // the personal slug directly (a consistent read) so it is sorted with the rest before the checks below.
+    let personalStored = teams.some((t) => t.slug === personal);
+    if (!personalStored && (await stores.teams.teamExists(personal))) {
+      personalStored = true;
+      const t = await stores.teams.getTeam(personal, [me]);
+      if (t && !isExpired(t, now())) teams.push(t);
+    }
+    // Teams an earlier request deleted without finishing.
+    const unfinished = await stores.teams.deletedTeams(me, [personal]);
+    const remove: Team[] = [];
+    const leave: string[] = [];
+    const lastOwner: string[] = [];
+    for (const t of teams) {
+      const members = await stores.teams.members(t.slug);
+      const mine = members.find((m) => m.principal === me);
+      if (!mine) continue;
+      const others = members.filter((m) => m.principal !== me);
+      if (others.length === 0) {
+        remove.push(t);
+        continue;
+      }
+      const owns = (mine.role ?? "owner") === "owner";
+      const otherOwner = others.some((m) => m.principal.startsWith("user:") && (m.role ?? "owner") === "owner");
+      if (owns && !otherOwner) lastOwner.push(t.slug);
+      else leave.push(t.slug);
+    }
+    if (lastOwner.length) {
+      throw new ApiError(
+        "last_owner",
+        `you are the last owner of ${lastOwner.join(", ")}, which other people belong to; make another member an ` +
+          "owner, or remove the other members, first",
+        { teams: lastOwner },
+      );
+    }
+
+    const notEmpty: string[] = [];
+    const billed: BillingRecord[] = [];
+    let why = "";
+    for (const t of remove) {
+      const { problem, billing } = await deletionBlocker(t, { cancelling: true });
+      if (problem) {
+        notEmpty.push(t.slug);
+        why ||= `${t.slug}: ${problem}`;
+      }
+      if (billing.customerId !== null || billing.ownerSubscriptionId !== null || billing.pendingActions.length)
+        billed.push(billing);
+    }
+    if (notEmpty.length) throw new ApiError("team_not_empty", why, { teams: notEmpty });
+    if (billed.length && !deps.billing) {
+      throw new ApiError("internal", "billing is not configured on this deployment", undefined, { status: 503 });
+    }
+    // The one place that decides whether this deployment can delete sign-in identities.
+    const directory = deps.directory ?? null;
+    let inDirectory = WORKOS_USER_ID.test(id.id);
+    if (inDirectory) {
+      try {
+        if (!directory) throw new Error("no identity directory client (LOOKOUT_WORKOS_API_KEY)");
+        inDirectory = await directory.hasUser(id.id);
+      } catch (e) {
+        logger.error("account deletion: the identity directory is not ready", { detail: (e as Error).message });
+        throw new ApiError("internal", "account deletion is not configured on this deployment", undefined, {
+          status: 503,
+        });
+      }
+      // No such user. With a deleted personal team and no other team, an earlier request got this far and deleted it.
+      // Otherwise the key is most likely for another WorkOS environment: going on would delete everything but the
+      // person's sign-in and call that done.
+      if (!inDirectory && (remove.length > 0 || leave.length > 0 || !unfinished.includes(personal))) {
+        logger.error("account deletion: WorkOS has no such user; is the key for this environment?");
+        throw new ApiError(
+          "internal",
+          "your sign-in was not found, so nothing was deleted; try again later",
+          undefined,
+          {
+            status: 503,
+          },
+        );
+      }
+    }
+    // The last check, since it calls Stripe: what Stripe itself still holds for these teams, whatever status is
+    // recorded here. If it cannot answer, nothing is deleted.
+    const stripe = deps.billing?.stripe.bounded(REQUEST_BUDGET_MS);
+    const subscriptions = await readSubscriptions("account deletion", stripe!, billed);
+    const unended = subscriptions.filter((x) => x.unended.length).map((x) => x.team);
+    if (unended.length && body.cancel_subscription !== true) {
+      throw new ApiError(
+        "subscription_active",
+        `closing the account cancels the subscription on ${unended.join(", ")} now, with no refund, and the rest of ` +
+          "the paid period is lost; send cancel_subscription: true to go ahead",
+        { teams: unended },
+      );
+    }
+
+    // 1. Stripe: cancel at once (no proration, no refund), then sync, so the billing item is no longer live. Then
+    // every team's queued follow-ups (pendingActions), before any history goes; deleteTeamAt runs any queued since.
+    let canceled = 0;
+    for (const x of subscriptions) {
+      const n = await endTeamSubscriptions({ stripe: stripe!, store: stores.billing, sync: billingSync }, x, () =>
+        assertOnlyMember(x.team, me),
+      );
+      if (n) logger.info("account deletion: canceled subscriptions", { team: x.team, subscriptions: x.unended });
+      canceled += n;
+    }
+    for (const x of subscriptions) await runPendingActions(x.team);
+
+    // What an earlier request left behind its tombstones.
+    for (const slug of unfinished) await finish(slug, me);
+
+    // 2. Each team the person alone belongs to, and the personal slug when nothing at all is stored there (a personal
+    // team that was never stored still has feedback). A personal team stored there that the person no longer
+    // belongs to is someone else's now, and a tombstone there is already deleted: of those, only the person's own
+    // feedback goes.
+    const slugs = remove.map((t) => t.slug);
+    if (!remove.some((t) => t.slug === personal) && !leave.includes(personal)) {
+      if (personalStored) await stores.feedback.deleteSubmissions(personal, id.id);
+      else slugs.push(personal);
+    }
+    for (const slug of slugs) {
+      // Someone who joined since the checks would lose the history below: refuse before writing anything there.
+      await assertOnlyMember(slug, me);
+      await stores.alerts.deleteAll(slug);
+      await stores.feedback.deleteSubmissions(slug, null);
+      await stores.billing.clearBillingEmail(slug);
+      await deleteTeamAt(slug, actor, { forget: true, onlyMember: me });
+    }
+
+    // 3. The person's own feedback in the teams they leave and a billing email no longer needed, then the memberships.
+    for (const slug of leave) {
+      await stores.feedback.deleteSubmissions(slug, id.id);
+      // The payer's email may be this person's. A team whose subscription has not ended still needs its payer's
+      // contact; the sync that ends it deletes the email then (decideSync).
+      const billing = await stores.billing.get(slug);
+      if (billing.ownerSubscriptionId === null || hasEnded(billing.ownerStatus)) {
+        await stores.billing.clearBillingEmail(slug);
+      }
+      const r = await stores.teams.removeMember(slug, me, actor);
+      // Only if the other owner left since the checks; writes are done by now, so a 500 and a retry checks again.
+      if (r === "last_owner") throw new Error(`the closing person became the last owner of ${slug}`);
+    }
+
+    // 4. The sign-in identity, last.
+    if (inDirectory) await directory!.deleteUser(id.id);
+    logger.info("account deleted", { deleted: slugs.length, left: leave.length, canceled });
+    return { status: 204 };
+  });
+
   // The only unauthenticated write. The caller is identified by the transport's source address alone; the request
   // line carries neither it nor the token (finish logs labels, never the body or the address). Registered raw and
   // the body never read: it takes none, and a parse error would be a response the contract does not list.
@@ -564,7 +890,8 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     const token = parsed && (await stores.tokens.getToken(parsed.id));
     if (!parsed || !token || token.team !== slug || token.revokedAt !== null || token.expiresAt <= at) throw notFound();
     if (!secretMatches(parsed.secret, token.secretHash)) throw notFound();
-    // claimTeam refuses a team that is missing, already claimed or past delete_at.
+    // claimTeam refuses a team that is missing, already claimed or past delete_at. Its one transaction also revokes
+    // the account's tokens, so no claimed team keeps one and no refused claim costs an account its only way in.
     const r = await stores.teams.claimTeam(
       slug,
       token.id,
@@ -583,7 +910,10 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     const claimed = await stores.teams.getTeam(slug, c.identity!.principals);
     if (!claimed) throw notFound();
     c.resolved.team = slug;
-    return { status: 200, body: summary(claimed, "owner") };
+    return {
+      status: 200,
+      body: { ...summary(claimed, "owner"), signup_token: { revoked: true, next: claimedNext(slug) } },
+    };
   });
 
   route("PATCH", "/v1/teams/{team}", true, async (c) => {
@@ -597,38 +927,66 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
   });
 
   route("DELETE", "/v1/teams/{team}", true, async (c) => {
-    let t = await teamFor(c);
+    const me = userPrincipal(c.identity!.id);
+    const slug = String(c.params[0]);
+    const cancel = parseTeamDeleteBody(c.body).cancel_subscription === true;
+    if (!isTokenIdentity(c.identity!.id) && (await stores.teams.deletedTeams(me)).includes(slug)) {
+      // An earlier request deleted the team and failed before everything it held was gone.
+      await finish(slug, me);
+      return { status: 204 };
+    }
+    const t = await teamFor(c);
     await ownerOnly(c, t, "delete the team");
     if (t.slug.startsWith(PERSONAL_PREFIX))
       throw new ApiError("validation_failed", "a personal team cannot be deleted");
-    for (let attempt = 1; ; attempt++) {
-      // A team still alerting or paying cannot go: prune, cancel, or let the upgrade settle first. The store deletes
-      // only at the revision and billing version checked here, so a change in between is caught and checked again.
-      const billing = await stores.billing.get(t.slug);
-      const current = billing.currentAttemptId
-        ? await stores.billing.getAttempt(t.slug, billing.currentAttemptId)
-        : null;
-      if (t.monitors.length) {
-        throw new ApiError("team_not_empty", `the team has ${t.monitors.length} monitor(s); prune them first`);
-      }
-      if (billing.ownerSubscriptionId !== null && isLive(billing.ownerStatus)) {
-        throw new ApiError("team_not_empty", "the team has a live subscription; cancel it in the billing portal first");
-      }
-      if (current && !isTerminal(current.state)) {
+
+    // A team still alerting cannot go, nor one with an upgrade in progress: prune, or let the upgrade settle first.
+    // Then Stripe says what still bills: refused, unless the owner asked to cancel it.
+    let writing = false;
+    /** Before each write to Stripe: a delete that would be refused for another reason cancels nothing. */
+    const stillDeletable = async () => {
+      const current = await teamFor(c);
+      await ownerOnly(c, current, "delete the team");
+      const { problem } = await deletionBlocker(current, { cancelling: true });
+      if (problem) throw new ApiError("team_not_empty", problem);
+      writing = true;
+    };
+    const endBilling = async (billing: BillingRecord): Promise<boolean> => {
+      if (billing.customerId === null && billing.ownerSubscriptionId === null) return false;
+      const stripe = deletionStripe();
+      const [found] = await readSubscriptions("team deletion", stripe, [billing]);
+      // A superseded subscription whose cancel is queued ends with the queue, so it asks nothing of the owner.
+      const queued = billing.pendingActions.flatMap((a) =>
+        a.kind === "cancel_subscription" ? [a.subscriptionId] : [],
+      );
+      const unended = found.unended.filter((id) => !queued.includes(id));
+      if (unended.length && !cancel) {
         throw new ApiError(
-          "team_not_empty",
-          "an upgrade is in progress; let it finish first (dalmatian upgrade status)",
+          "subscription_active",
+          "the team has a subscription that has not ended; cancel it in the billing portal and delete the team once " +
+            "it has ended, or send cancel_subscription: true to cancel it now, with no refund: the rest of the paid " +
+            "period is lost",
+          { teams: [t.slug] },
         );
       }
-      const r = await stores.teams.deleteTeam(t.slug, t.revision, billing.version, actorOf(c));
-      if (r === "forbidden") throw notOwner("delete the team");
-      if (r === "deleted") break;
-      if (attempt >= 3) throw new Error(`team ${t.slug} kept changing during delete`);
-      t = await teamFor(c);
+      if (!unended.length && !found.ownerToSync) return false;
+      const n = await endTeamSubscriptions(
+        { stripe, store: stores.billing, sync: billingSync },
+        { ...found, unended },
+        stillDeletable,
+      );
+      if (n) logger.info("team deletion: canceled subscriptions", { team: t.slug, subscriptions: unended });
+      return true;
+    };
+    try {
+      await deleteTeamAt(t.slug, actorOf(c), { endBilling });
+    } catch (e) {
+      // A refusal reads as "nothing written". After a cancel it is a 500, and the same request checks again.
+      if (writing && e instanceof ApiError) {
+        throw new Error(`team ${t.slug} changed after its subscription was canceled: ${e.message}`);
+      }
+      throw e;
     }
-    // The tombstone hides the team at once; its tokens are revoked so they stop authenticating too.
-    for (const token of await stores.tokens.listTokens(t.slug))
-      await stores.tokens.revokeToken(t.slug, token.id, now());
     return { status: 204 };
   });
 
@@ -775,6 +1133,49 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
     if (r === "not_found") throw new ApiError("not_found", `channel ${name} not found`);
     if (r === "in_use") throw new ApiError("validation_failed", `channel ${name} is used by a monitor`);
     return { status: 204 };
+  });
+
+  // A test alert, so a person can see a channel work during setup instead of waiting for a real event. Any
+  // member may send one, team tokens included, so an agent can offer it right after the first apply. Sent straight to
+  // the channel (alerts/test-alert.ts): no alert history, no dedupe records, nothing on the bus. What the destination
+  // answered comes back as a 200 either way, so the caller can say why a send failed.
+  route("POST", "/v1/teams/{team}/channels/{name}/test", true, async (c) => {
+    const t = await teamFor(c);
+    const name = c.params[1];
+    const { monitor } = parseChannelTestBody(c.body);
+    const channel = t.channels.find((x) => x.name === name);
+    if (!channel) throw new ApiError("not_found", `channel ${name} not found`);
+    const m = monitor === undefined ? undefined : t.monitors.find((x) => x.name === monitor);
+    if (monitor !== undefined && !m) throw new ApiError("not_found", `monitor ${monitor} not found`);
+    if (m && !m.channels.includes(name)) {
+      throw new ApiError("validation_failed", `monitor ${monitor} does not alert channel ${name}`);
+    }
+    const at = now();
+    if (!(await stores.teams.takeTestSend(t.slug, at, MAX_TEST_SENDS_PER_MINUTE))) {
+      const wait = Math.ceil((TEST_SEND_WINDOW_MS - (at % TEST_SEND_WINDOW_MS)) / 1000);
+      throw new ApiError(
+        "rate_limited",
+        `a team can send at most ${MAX_TEST_SENDS_PER_MINUTE} test alerts a minute; try again in ${wait}s`,
+        undefined,
+        { headers: { "retry-after": String(wait) } },
+      );
+    }
+    // Deleted since the team was read: not found, as the next request would say.
+    const secret = await stores.teams.channelSecret(t.slug, name);
+    if (secret === null) throw new ApiError("not_found", `channel ${name} not found`);
+    const outcome = await sendTestAlert(
+      { name, type: channel.type, secret },
+      {
+        team: t.slug,
+        ...(monitor !== undefined ? { monitor } : {}),
+        network: m?.network ?? deps.networks[0] ?? "",
+        at: new Date(at).toISOString(),
+      },
+      { cipher, sinks: channelSinks() },
+    );
+    // Labels and the classified error only: never the URL.
+    logger.info("test alert sent", { team: t.slug, type: channel.type, ...outcome });
+    return { status: 200, body: outcome };
   });
 
   // Team tokens. Only a person may issue, list or revoke them: a token cannot mint
@@ -1043,12 +1444,14 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
       now(),
     );
     // What the compiler left out of each network's snapshot, while the team is still at the revision it read.
-    // A newer revision has not been compiled yet, so its monitors read as active until the compiler says otherwise.
+    // A network with no record for the current revision has not compiled it yet: its monitors read as pending.
     // The record names every left-out monitor even when its capped errors no longer give the reason.
     const leftOut = new Map<string | null, string[]>();
+    const compiledFor = new Map<string, { version: string; compiledAt: string | null }>();
     for (const network of deps.networks) {
       const compiled = await stores.compileStatus.get(t.slug, network);
       if (compiled?.revision !== t.revision) continue;
+      compiledFor.set(network, { version: compiled.version, compiledAt: compiled.compiledAt ?? null });
       for (const e of compiled.errors) leftOut.set(e.monitor, [...(leftOut.get(e.monitor) ?? []), e.reason]);
       for (const name of compiled.omitted ?? []) if (!leftOut.has(name)) leftOut.set(name, [LEFT_OUT]);
       if (compiled.teamWide && !leftOut.has(null)) leftOut.set(null, [LEFT_OUT]);
@@ -1074,11 +1477,23 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
             if (problem) why.push(problem);
           }
           const notRunning = m.enabled && why.length > 0;
+          // Not running wins; otherwise a monitor is active only once its revision compiled and, when the engine's
+          // status is fresh, the engine has loaded that version. A stale engine status falls back to the record.
+          const compiled = compiledFor.get(m.network);
+          const pending =
+            m.enabled && !notRunning
+              ? !compiled
+                ? `revision ${t.revision} is not compiled yet`
+                : engineBehind(m.network, compiled.version, engine.live)
+                  ? "compiled, waiting for the engine to load it"
+                  : null
+              : null;
           return {
             name: m.name,
             enabled: m.enabled,
-            state: !m.enabled ? "paused" : notRunning ? "not_running" : "active",
-            ...(notRunning ? { reason: why.join("; ") } : {}),
+            state: !m.enabled ? "paused" : notRunning ? "not_running" : pending ? "pending" : "active",
+            ...(notRunning ? { reason: why.join("; ") } : pending ? { reason: pending } : {}),
+            compiled_at: compiled?.compiledAt ?? null,
             last_alert_at: s?.lastAlertAt ?? null,
             alerts_24h: s?.alerts24h ?? 0,
           };
@@ -1258,7 +1673,10 @@ export function createApp(deps: AppDeps): (req: ApiRequest) => Promise<ApiRespon
         let raw: Buffer | undefined;
         if (r.raw) {
           raw = req.rawBody ?? (req.body === undefined ? undefined : Buffer.from(req.body, "utf8"));
-        } else if (req.body && (r.method === "POST" || r.method === "PUT" || r.method === "PATCH")) {
+        } else if (
+          req.body &&
+          (r.method === "POST" || r.method === "PUT" || r.method === "PATCH" || r.method === "DELETE")
+        ) {
           if (Buffer.byteLength(req.body, "utf8") > MAX_BODY_BYTES) {
             throw new ApiError("validation_failed", `body exceeds ${MAX_BODY_BYTES} bytes`);
           }

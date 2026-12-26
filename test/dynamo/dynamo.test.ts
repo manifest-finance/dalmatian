@@ -34,6 +34,7 @@ import { RejectionConflict } from "../../src/compiler/rejections.js";
 import {
   DynamoFeedbackStore,
   DynamoRejectionStore,
+  DynamoAlertStore,
   DynamoStores,
   DynamoTeamStore,
   documentClient,
@@ -47,9 +48,11 @@ import {
 } from "../../src/store/types.js";
 import { changedFunctionAddresses, sharedEntryBytes, withTeamFunctions } from "../../src/compiler/index.js";
 import {
+  BatchWriteCommand,
   GetCommand,
   PutCommand,
   QueryCommand,
+  ScanCommand,
   TransactWriteCommand,
   UpdateCommand,
   type DynamoDBDocumentClient,
@@ -64,7 +67,9 @@ import { FEEDBACK_RETENTION_DAYS, type FeedbackRecord } from "../../src/domain/f
 import { teamManagementStoreTests } from "../support/team-management.js";
 import { unclaimedTeamStoreTests } from "../support/unclaimed-team.js";
 import { signupSweeperTests } from "../support/signup-sweeper.js";
+import { testSendStoreTests } from "../support/test-sends.js";
 import { newUnclaimedTeam } from "../../src/domain/unclaimed.js";
+import { signupSweeperFromEnv } from "../../src/signup/sweeper.js";
 import { createTables } from "../../src/store/dynamo-tables.js";
 
 const endpoint = process.env.DYNAMODB_ENDPOINT;
@@ -149,6 +154,40 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       );
     });
 
+    it("deleteTeam with forget leaves a tombstone without the name and creator; without it, both stay", async () => {
+      const db = documentClient(clientConfig);
+      const item = async (s: string) => {
+        const key = { pk: `TEAM#${s}`, sk: "TEAM" };
+        const out = await db.send(new GetCommand({ TableName: tables.teams, Key: key, ConsistentRead: true }));
+        return out.Item!;
+      };
+      const o = userPrincipal(`u_${randomBytes(4).toString("hex")}`);
+      const actor: Actor = { user: o, principals: [o] };
+      const make = async () => {
+        const t = { slug: `fg-${randomBytes(4).toString("hex")}`, name: "Secret name", plan: "personal", limit: 10 };
+        assert.equal(await stores.teams.createTeam(t, o, o.slice(5), 10, Date.now()), "created");
+        return t.slug;
+      };
+      const forgotten = await make();
+      const kept = await make();
+      const fv = (await stores.billing.get(forgotten)).version;
+      const kv = (await stores.billing.get(kept)).version;
+      assert.equal(await stores.teams.deleteTeam(forgotten, 0, fv, actor, { forget: true }), "deleted");
+      assert.equal(await stores.teams.deleteTeam(kept, 0, kv, actor), "deleted");
+      const f = await item(forgotten);
+      assert.ok(f.deleted_at !== undefined);
+      assert.equal(f.name, undefined);
+      assert.equal(f.created_by, undefined);
+      const k = await item(kept);
+      assert.equal(k.name, "Secret name");
+      assert.equal(k.created_by, o.slice(5));
+      // The slug stays taken, and nothing of the team is readable.
+      assert.equal(await stores.teams.teamExists(forgotten), true);
+      assert.equal(await stores.teams.getTeam(forgotten, [o]), null);
+      await stores.teams.clearDeletedTeam(forgotten);
+      assert.deepEqual(await stores.teams.members(forgotten), []);
+    });
+
     it("putTeam on an existing team keeps its monitors, channels and revision", async () => {
       await stores.teams.applyMonitors(slug, 0, [M("A")]);
       await stores.teams.putTeam({ slug, name: "Renamed", plan: "enterprise", limit: null });
@@ -179,15 +218,16 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
 
   describe("signup sweeper", () => {
     let t: DynamoTables;
+    const freshStores = async () => {
+      const suffix = randomBytes(4).toString("hex");
+      t = { teams: `teams-${suffix}`, plans: `plans-${suffix}`, alerts: `alerts-${suffix}` };
+      await createTables(new DynamoDBClient(clientConfig), t);
+      const fresh = new DynamoStores(documentClient(clientConfig), t);
+      await fresh.teams.indexStoredFunctions();
+      return fresh;
+    };
     signupSweeperTests(
-      async () => {
-        const suffix = randomBytes(4).toString("hex");
-        t = { teams: `teams-${suffix}`, plans: `plans-${suffix}`, alerts: `alerts-${suffix}` };
-        await createTables(new DynamoDBClient(clientConfig), t);
-        const fresh = new DynamoStores(documentClient(clientConfig), t);
-        await fresh.teams.indexStoredFunctions();
-        return fresh;
-      },
+      freshStores,
       async (slug) =>
         (
           await documentClient(clientConfig).send(
@@ -195,6 +235,71 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
           )
         ).Item,
     );
+
+    /** An unclaimed team signed up at `created`, with its token. */
+    async function signedUp(stores: DynamoStores, created: number) {
+      const team = newUnclaimedTeam(created);
+      const { id, secret } = newToken();
+      const token: TokenRecord = {
+        id,
+        team: team.slug,
+        name: "signup",
+        secretHash: hashSecret(secret),
+        createdBy: "signup",
+        createdAt: created,
+        expiresAt: created + 90 * 24 * H,
+        revokedAt: null,
+      };
+      const limits = { ipKey: `ip-${id}`, ipMax: 5, ipTtl: 1, cap: 1000 };
+      assert.equal(await stores.teams.createUnclaimedTeam(team, token, limits), "created");
+      return team;
+    }
+
+    it("lists the removed teams of every page of the table", async () => {
+      const fresh = await freshStores();
+      const now = Date.now();
+      const slugs: string[] = [];
+      for (let n = 0; n < 2; n++) {
+        const team = await signedUp(fresh, now - 40 * 24 * H);
+        assert.equal(await fresh.teams.removeUnclaimedTeam(team.slug, 0, now), "removed");
+        slugs.push(team.slug);
+      }
+      const db = documentClient(clientConfig);
+      const send = db.send.bind(db) as (c: unknown) => Promise<any>;
+      (db as any).send = (c: unknown) => send(c instanceof ScanCommand ? new ScanCommand({ ...c.input, Limit: 1 }) : c);
+      const listed = await new DynamoStores(db, t).teams.pendingRemovals();
+      assert.deepEqual(listed.map((r) => r.slug).sort(), slugs.sort());
+    });
+
+    it("the sweep the Lambda runs deletes the alerts from the alerts table", async () => {
+      const fresh = await freshStores();
+      const now = Date.now();
+      const team = await signedUp(fresh, now - 40 * 24 * H);
+      await fresh.alerts.record(team.slug, alert("a1", "A", H, now));
+      await fresh.alerts.recordLastAlert(team.slug, "A", new Date(now - H).toISOString());
+      // The client signupSweeperFromEnv makes reads its settings from the environment: DynamoDB Local, no profile.
+      const local: Record<string, string | undefined> = {
+        AWS_ENDPOINT_URL_DYNAMODB: endpoint,
+        AWS_REGION: clientConfig.region,
+        AWS_ACCESS_KEY_ID: "local",
+        AWS_SECRET_ACCESS_KEY: "local",
+        AWS_SESSION_TOKEN: undefined,
+        AWS_PROFILE: undefined,
+      };
+      const before = Object.keys(local).map((k) => [k, process.env[k]] as const);
+      const set = (k: string, v: string | undefined) => {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      };
+      for (const [k, v] of Object.entries(local)) set(k, v);
+      try {
+        const sweep = signupSweeperFromEnv({ LOOKOUT_TEAMS_TABLE: t.teams, LOOKOUT_ALERTS_TABLE: t.alerts });
+        assert.deepEqual(await sweep(), { removed: 1, failed: 0, unfinished: 0 });
+      } finally {
+        for (const [k, v] of before) set(k, v);
+      }
+      assert.equal(await fresh.alerts.deleteAll(team.slug), 0);
+    });
   });
 
   // A membership or billing change injected at a chosen point of another write, through a client that runs it just
@@ -286,6 +391,52 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.deepEqual(await roles(team), { [a]: "member", [b]: "owner" });
     });
 
+    it("names a deleted team to its owner after a failure at any batch of its clearing, and a repeat finishes", async () => {
+      for (let failAt = 1; ; failAt++) {
+        const { team, a, b } = await twoOwners();
+        for (let i = 0; i < 26; i++) {
+          const { id, secret } = newToken();
+          const inv = { id, team, role: "member" as const, label: null, secretHash: hashSecret(secret), createdBy: a };
+          const dates = { createdAt: now, expiresAt: now + 3600_000 };
+          assert.equal(await stores.teams.createInvite({ ...inv, ...dates }, 50, now, as(a)), "created");
+        }
+        assert.equal(await stores.teams.deleteTeam(team, 0, 0, as(a)), "deleted");
+        const db = documentClient(clientConfig);
+        let batch = 0;
+        const failing = {
+          send: (cmd: any) => {
+            if (cmd instanceof BatchWriteCommand && ++batch === failAt) return Promise.reject(new Error("throttled"));
+            return db.send(cmd);
+          },
+        } as unknown as typeof db;
+        const store = new DynamoTeamStore(failing, tables.teams);
+        const failed = await store.clearDeletedTeam(team, a).then(
+          () => false,
+          () => true,
+        );
+        if (!failed) {
+          // Two batches each of lookups and invites, one for b, one for a.
+          assert.equal(failAt, 7);
+          break;
+        }
+        assert.deepEqual(await stores.teams.deletedTeams(a), [team], `failed at batch ${failAt}`);
+        await stores.teams.clearDeletedTeam(team, a);
+        const left = await db.send(
+          new QueryCommand({
+            TableName: tables.teams,
+            KeyConditionExpression: "pk = :pk",
+            ExpressionAttributeValues: { ":pk": `TEAM#${team}` },
+            ConsistentRead: true,
+          }),
+        );
+        assert.deepEqual(
+          left.Items!.map((i) => i.sk),
+          ["TEAM"],
+        );
+        assert.deepEqual(await stores.teams.deletedTeams(b), []);
+      }
+    });
+
     it("refuses a channel whose write lands after the delete, leaving no secret on the tombstone", async () => {
       const { team, a } = await twoOwners();
       // The channel route found the team; the owner deletes it before the channel write.
@@ -302,7 +453,8 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.deepEqual(item.Item?.channels, {});
     });
 
-    it("retries a claim whose billing version moved between its read and its write, keeping both writes", async () => {
+    /** An unclaimed team and its sign-up token, stored. */
+    async function signedUp() {
       const team = newUnclaimedTeam(now);
       const { id, secret } = newToken();
       const token = {
@@ -322,13 +474,52 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
         cap: 1e6,
       };
       assert.equal(await stores.teams.createUnclaimedTeam(team, token, limits), "created");
+      return { team, token };
+    }
+    const personal = { plan: "personal", limit: 10 };
+    const newPerson = () => `p_${randomBytes(4).toString("hex")}`;
+
+    it("refuses a claim that a token issued after its read would outlive, then cancels both on the next", async () => {
+      const { team, token } = await signedUp();
+      const late = { ...token, id: newToken().id, name: "late" };
+      const racing = racingStore(
+        (cmd) => cmd instanceof TransactWriteCommand,
+        async () => assert.equal(await stores.tokens.issueToken(late, 50), "created"),
+      );
+      const p = newPerson();
+      assert.equal(await racing.claimTeam(team.slug, token.id, p, personal, 10, now), "not_found");
+      assert.equal((await stores.teams.getTeam(team.slug, [tokenPrincipal(token.id)]))?.plan, "unclaimed");
+      assert.equal((await stores.tokens.listTokens(team.slug)).length, 2, "a refused claim cancels nothing");
+      assert.equal(await racing.claimTeam(team.slug, token.id, p, personal, 10, now), "claimed");
+      assert.deepEqual(await stores.tokens.listTokens(team.slug), []);
+      assert.equal((await stores.tokens.getToken(late.id))?.revokedAt, now);
+    });
+
+    it("leaves the account and its token as they were when the claim's write fails", async () => {
+      const { team, token } = await signedUp();
+      const failing = racingStore(
+        (cmd) => cmd instanceof TransactWriteCommand,
+        async () => {
+          throw new Error("write failed");
+        },
+      );
+      const p = newPerson();
+      await assert.rejects(failing.claimTeam(team.slug, token.id, p, personal, 10, now), /write failed/);
+      assert.equal((await stores.tokens.getToken(token.id))?.revokedAt, null);
+      assert.equal((await stores.teams.getTeam(team.slug, [tokenPrincipal(token.id)]))?.plan, "unclaimed");
+      assert.equal(await stores.teams.getTeam(team.slug, [userPrincipal(p)]), null);
+      assert.equal(await failing.claimTeam(team.slug, token.id, p, personal, 10, now), "claimed");
+    });
+
+    it("retries a claim whose billing version moved between its read and its write, keeping both writes", async () => {
+      const { team, token } = await signedUp();
       const racing = racingStore(
         (cmd) => cmd instanceof TransactWriteCommand,
         async () => assert.equal(await stores.billing.setCustomer(team.slug, "cus_race"), "cus_race"),
       );
-      const p = `p_${randomBytes(4).toString("hex")}`;
-      const personal = { plan: "personal", limit: 10 };
-      assert.equal(await racing.claimTeam(team.slug, id, p, personal, 10, now), "claimed");
+      const p = newPerson();
+      assert.equal(await racing.claimTeam(team.slug, token.id, p, personal, 10, now), "claimed");
+      assert.equal((await stores.tokens.getToken(token.id))?.revokedAt, now);
       const b = await stores.billing.get(team.slug);
       assert.deepEqual([b.customerId, b.basePlan, b.baseLimit, b.version], ["cus_race", "personal", 10, 2]);
       assert.equal((await stores.teams.getTeam(team.slug, [userPrincipal(p)]))?.plan, "personal");
@@ -491,6 +682,23 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       await stores.teams.applyMonitors(slug, 1, []);
       assert.equal(await stores.teams.deleteChannel(slug, "security"), "deleted");
       assert.deepEqual((await stores.teams.getTeam(slug, me))!.channels, []);
+    });
+  });
+
+  describe("test alert sends", () => {
+    testSendStoreTests(() => stores);
+
+    it("keeps the window's counter item until an hour after the window ends", async () => {
+      const at = Date.parse("2026-12-21T10:00:30Z");
+      assert.equal(await stores.teams.takeTestSend(slug, at, 5), true);
+      const window = Math.floor(at / 60_000);
+      const item = (
+        await documentClient(clientConfig).send(
+          new GetCommand({ TableName: tables.teams, Key: { pk: `TESTSEND#${slug}`, sk: `WINDOW#${window}` } }),
+        )
+      ).Item!;
+      assert.equal(item.count, 1);
+      assert.equal(item.ttl, Date.parse("2026-12-21T11:01:00Z") / 1000);
     });
   });
 
@@ -791,6 +999,19 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.deepEqual([got?.omitted, got?.teamWide], [["A"], false]);
       assert.equal(got?.errors[0].reason.length, MAX_COMPILE_REASON);
       assert.equal(await stores.compileStatus.get(slug, "other-network"), null);
+      assert.equal(got?.compiledAt, undefined, "a record written without compiledAt reads without it");
+      await stores.compileStatus.replace(
+        network,
+        new Map([[slug, { ...record(1), compiledAt: "2026-12-20T09:30:00.000Z" }]]),
+      );
+      assert.equal((await stores.compileStatus.get(slug, network))?.compiledAt, "2026-12-20T09:30:00.000Z");
+      // The fenced write keeps compiledAt too.
+      await stores.compileStatus.replace(
+        network,
+        new Map([[slug, { ...record(1), compiledAt: "2026-12-21T09:30:00.000Z" }]]),
+        { version: "v3", teams: new Map([[slug, 1]]) },
+      );
+      assert.equal((await stores.compileStatus.get(slug, network))?.compiledAt, "2026-12-21T09:30:00.000Z");
       // The team item, its members and the compiler's scan are unaffected by the record.
       assert.equal((await stores.teams.getTeam(slug, me))?.slug, slug);
       const scanned = await new DynamoTeamRulesSource(documentClient(clientConfig), tables.teams).teamRules();
@@ -882,6 +1103,14 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.equal(await rejections.put(network, { rejections: [], statusVersion: "v21" }, 1), 2);
       await assert.rejects(rejections.put(network, { rejections: [r], statusVersion: "v21" }, 1), RejectionConflict);
       assert.deepEqual(await rejections.get(network), { rejections: [], statusVersion: "v21", rev: 2 });
+      // The status format round-trips, so the scheduled run sees the migration as done.
+      assert.equal(await rejections.put(network, { rejections: [], statusVersion: "v21", statusFormat: 2 }, 2), 3);
+      assert.deepEqual(await rejections.get(network), {
+        rejections: [],
+        statusVersion: "v21",
+        statusFormat: 2,
+        rev: 3,
+      });
     });
   });
 
@@ -954,6 +1183,42 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.equal(await get("DAY#2026-12-08"), undefined); // gaps leave the feedback counter alone
     });
 
+    // Account deletion: the person's own submissions in a team they leave, or all of a team's.
+    it("deleteSubmissions deletes only the given person's submissions, or every one with null, and no counters", async () => {
+      const other = `${slug}-other`;
+      /** "submitted_by:message" of each submission stored for the team, sorted. */
+      const subs = async (team: string) => {
+        const out = await db.send(
+          new QueryCommand({
+            TableName: tables.teams,
+            KeyConditionExpression: "pk = :pk AND begins_with(sk, :s)",
+            ExpressionAttributeValues: { ":pk": `FEEDBACK#${team}`, ":s": "SUBMISSION#" },
+            ConsistentRead: true,
+          }),
+        );
+        const items = out.Items ?? [];
+        return items.map((i) => `${i.submitted_by}:${i.message}`).sort();
+      };
+      const by = (n: number, who: string, extra: Partial<FeedbackRecord> = {}) =>
+        record(n, { submittedBy: who, message: `m${n}`, ...extra });
+      assert.equal(await stores.feedback.submit(by(0, "user_1"), 50), "stored");
+      assert.equal(await stores.feedback.submit(by(1, "user_2"), 50), "stored");
+      assert.equal(await stores.feedback.submitGap(by(2, "user_1", { type: "gap" })), 1);
+      // More than one batch of 25, so the paging and batching are exercised.
+      for (let n = 3; n < 33; n++) await stores.feedback.submitGap(by(n, "user_2", { type: "gap" }));
+      assert.equal(await stores.feedback.submit(by(40, "user_1", { team: other }), 50), "stored");
+
+      assert.equal(await stores.feedback.deleteSubmissions(slug, "user_1"), 2);
+      const left = await subs(slug);
+      assert.equal(left.length, 31);
+      assert.ok(left.every((s) => s.startsWith("user_2:")));
+      assert.equal(await stores.feedback.deleteSubmissions(slug, null), 31);
+      assert.deepEqual(await subs(slug), []);
+      // The day counters are not submissions, and another team's submissions stay.
+      assert.ok(await get("DAY#2026-12-08"));
+      assert.deepEqual(await subs(other), ["user_1:m40"]);
+    });
+
     it("a gap put again, as an SDK retry after a lost response does, is not refused", async () => {
       const gap = record(0, { type: "gap" });
       assert.equal(await stores.feedback.submitGap(gap), 1);
@@ -968,6 +1233,56 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       const gap = record(0, { type: "gap" });
       assert.deepEqual(await new DynamoFeedbackStore(failing, tables.teams).submitGap(gap), { failed: throttled });
       assert.equal((await get(submissionSk(gap)))?.id, gap.id);
+    });
+  });
+
+  describe("bulk delete", () => {
+    /** Pages of two keys, `pages` for the team's partition and none for the other; the write answers are given. */
+    const stub = (pages: number, unprocessed: (call: number) => number) => {
+      const starts: unknown[] = [];
+      const deleted: string[] = [];
+      let writes = 0;
+      const db = {
+        send: async (cmd: any) => {
+          const { input } = cmd;
+          if (cmd instanceof QueryCommand) {
+            if (String(input.ExpressionAttributeValues![":t"]).startsWith("last#")) return { Items: [] };
+            starts.push(input.ExclusiveStartKey);
+            const page = (input.ExclusiveStartKey as { page: number } | undefined)?.page ?? 0;
+            const Items = [0, 1].map((i) => ({ team: "t", sk: `${page}-${i}` }));
+            return { Items, ...(page + 1 < pages ? { LastEvaluatedKey: { page: page + 1 } } : {}) };
+          }
+          const requests: any[] = input.RequestItems!.alerts;
+          const keep = Math.min(unprocessed(++writes), requests.length);
+          deleted.push(...requests.slice(keep).map((r) => r.DeleteRequest.Key.sk));
+          return { UnprocessedItems: keep ? { alerts: requests.slice(0, keep) } : {} };
+        },
+      } as unknown as DynamoDBDocumentClient;
+      const waits: number[] = [];
+      const store = new DynamoAlertStore(db, "alerts", async (ms) => void waits.push(ms));
+      return { store, starts, deleted, waits };
+    };
+
+    it("reads every page", async () => {
+      const s = stub(3, () => 0);
+      assert.equal(await s.store.deleteAll("t"), 6);
+      assert.deepEqual(s.starts, [undefined, { page: 1 }, { page: 2 }]);
+      assert.deepEqual(s.deleted, ["0-0", "0-1", "1-0", "1-1", "2-0", "2-1"]);
+      assert.deepEqual(s.waits, []);
+    });
+
+    it("sends the keys DynamoDB left unprocessed again, after a wait", async () => {
+      const s = stub(1, (call) => (call === 1 ? 2 : call === 2 ? 1 : 0));
+      assert.equal(await s.store.deleteAll("t"), 2);
+      assert.deepEqual(s.deleted.sort(), ["0-0", "0-1"]);
+      assert.equal(s.waits.length, 2);
+      assert.ok(s.waits[1] >= 50 && s.waits.every((w) => w > 0));
+    });
+
+    it("fails, rather than count them as deleted, when keys stay unprocessed", async () => {
+      const s = stub(2, () => 1);
+      await assert.rejects(s.store.deleteAll("t"), /still unprocessed after 8/);
+      assert.equal(s.starts.length, 1);
     });
   });
 
@@ -1011,6 +1326,32 @@ describe("DynamoDB stores (DynamoDB Local)", function () {
       assert.deepEqual(s.get("A"), { lastAlertAt: seeded[2].at, alerts24h: 2 });
       assert.deepEqual(s.get("B"), { lastAlertAt: new Date(now - 50 * H).toISOString(), alerts24h: 0 });
       assert.deepEqual(s.get("C"), { lastAlertAt: null, alerts24h: 0 });
+    });
+
+    it("deleteAll deletes every alert of the team, past one batch, and no other team's", async () => {
+      const now = Date.now();
+      for (let n = 0; n < 30; n++) await stores.alerts.record(slug, alert(`d${n}`, n % 2 ? "A" : "B", n * H, now));
+      const other = `${slug}-other`;
+      await stores.alerts.record(other, alert("keep", "A", H, now));
+      assert.equal(await stores.alerts.deleteAll(slug), 30);
+      assert.deepEqual(await stores.alerts.list(slug, { limit: 1000 }), []);
+      const kept = await stores.alerts.list(other, { limit: 10 });
+      assert.deepEqual(
+        kept.map((a) => a.id),
+        ["keep"],
+      );
+      assert.equal(await stores.alerts.deleteAll(slug), 0);
+    });
+
+    it("deleteAll ends after a page once told to stop, and the next call deletes the rest", async () => {
+      const now = Date.now();
+      const big = { summary: "x".repeat(100_000) };
+      // More than one 1 MB page.
+      for (let n = 0; n < 12; n++) await stores.alerts.record(slug, { ...alert(`p${n}`, "A", n * H, now), ...big });
+      await stores.alerts.recordLastAlert(slug, "A", new Date(now).toISOString());
+      const first = await stores.alerts.deleteAll(slug, () => true);
+      assert.ok(first > 0 && first < 12, `${first} deleted`);
+      assert.equal(await stores.alerts.deleteAll(slug, () => false), 13 - first);
     });
 
     it("a monitor name containing the key separator does not collide", async () => {

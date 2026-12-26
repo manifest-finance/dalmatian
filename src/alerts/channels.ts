@@ -12,6 +12,8 @@ export interface ChannelSource {
    * channel the monitor names but the team no longer has is left out.
    */
   monitorChannels(team: string, monitor: string): Promise<DeliveryChannel[] | null>;
+  /** Whether the team was deleted; false for a team that lives without the monitor, or was never there. */
+  teamDeleted(team: string): Promise<boolean>;
 }
 
 export interface MemoryTeam {
@@ -28,16 +30,27 @@ export interface MemoryTeam {
  * consumers together.
  */
 export class TeamStoreChannelSource implements ChannelSource {
-  constructor(private readonly teams: Pick<TeamStore, "monitorRoutes">) {}
+  constructor(private readonly teams: Pick<TeamStore, "monitorRoutes" | "teamDeleted">) {}
 
   monitorChannels(team: string, monitor: string): Promise<DeliveryChannel[] | null> {
     return this.teams.monitorRoutes(team, monitor);
+  }
+
+  teamDeleted(team: string): Promise<boolean> {
+    return this.teams.teamDeleted(team);
   }
 }
 
 /** In-memory ChannelSource for tests and local runs. */
 export class MemoryChannelSource implements ChannelSource {
-  constructor(readonly teams: Record<string, MemoryTeam> = {}) {}
+  constructor(
+    readonly teams: Record<string, MemoryTeam> = {},
+    readonly deleted = new Set<string>(),
+  ) {}
+
+  async teamDeleted(team: string): Promise<boolean> {
+    return this.deleted.has(team);
+  }
 
   async monitorChannels(team: string, monitor: string): Promise<DeliveryChannel[] | null> {
     const t = Object.hasOwn(this.teams, team) ? this.teams[team] : undefined;

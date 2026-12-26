@@ -34,12 +34,13 @@ An alert is kept for 90 days after its own time (`ALERT_RETENTION_DAYS`, `src/do
 
 The date of each monitor's latest alert outlives the alert, for `last_alert_at`: one item per monitor under `team` = `last#<slug>`, `sk` = `<monitor>`, with no expiry. The router writes it beside the deliveries (`keepLastAlerts` in `router.ts`), at most 2 s and best effort: a failure logs `last alert date not stored` and changes nothing else. An apply removes the dates of the monitors it deletes, and of those it creates, whose name may have been used before; a failure there logs `last alert dates not removed`.
 
-Four things can leave a deleted monitor's date (its name and a time) behind. `status` does not show it, and creating a monitor under that name removes it:
+When a team is deleted, its alerts and these dates go at once, however it is deleted.
+
+Three things can leave a deleted monitor's date (its name and a time) behind. `status` does not show it, and creating a monitor under that name removes it:
 
 - The apply's removal failed.
-- The router looked the monitor up before the delete and wrote the date after it. This is left open. A transaction that also checks the team item can make an apply fail with a conflict while alerts arrive. A second look at the monitor, then a delete, would work, and its permission could be limited to the `last#` partitions; but it adds a read for every date written and a right to delete to the alert path, for a name and a time that nobody is shown.
+- The router looked the monitor up before the delete and wrote the date after it. This is accepted. A transaction that also checks the team item can make an apply fail with a conflict while alerts arrive. A second look at the monitor, then a delete, would work, and its permission could be limited to the `last#` partitions; but it adds a read for every date written and a right to delete to the alert path, for a name and a time that nobody is shown.
 - `seed:last-alerts --run` wrote the date just after the delete, and its own removal was refused or it was killed before it. Running it again does not help: it now finds the monitor deleted and skips it.
-- The sweeper removed an unclaimed team that still had monitors. It does not remove dates, and the slug is never used again, so these stay.
 
 ### Alerts stored before the TTL
 

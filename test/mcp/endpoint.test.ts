@@ -25,6 +25,7 @@ describe("MCP endpoint", () => {
       assert.equal(r.status, 200);
       assert.deepEqual(await r.json(), {
         resource: `${MCP_CONFIG.publicUrl}/mcp`,
+        resource_name: "Dalmatian MCP",
         authorization_servers: [MCP_CONFIG.authkitDomain],
         bearer_methods_supported: ["header"],
       });
@@ -77,6 +78,7 @@ describe("MCP endpoint", () => {
       params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } },
     });
     assert.equal(init.protocolVersion, "2025-11-25");
+    assert.equal(init.serverInfo.title, "Dalmatian MCP");
     const old = await legacy({ method: "tools/list", params: {} });
     const modern = (await s.rpc("tools/list")).body.result;
     assert.deepEqual(

@@ -176,6 +176,11 @@ export class FakeStripe implements StripeClient {
     return s ? structuredClone(s) : null;
   }
 
+  async listSubscriptions(customer: string) {
+    this.enter("listSubscriptions", [customer]);
+    return [...this.subscriptions.values()].filter((s) => s.customer === customer).map((s) => structuredClone(s));
+  }
+
   async cancelSubscription(id: string) {
     this.enter("cancelSubscription", [id]);
     const s = this.subscriptions.get(id);

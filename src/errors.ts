@@ -13,7 +13,10 @@ export type ErrorCode =
   | "upgrade_in_progress"
   | "forbidden"
   | "team_not_empty"
-  | "rate_limited";
+  | "rate_limited"
+  | "confirmation_required"
+  | "last_owner"
+  | "subscription_active";
 
 export const STATUS: Record<ErrorCode, number> = {
   internal: 500,
@@ -30,6 +33,9 @@ export const STATUS: Record<ErrorCode, number> = {
   forbidden: 403,
   team_not_empty: 409,
   rate_limited: 429,
+  confirmation_required: 400,
+  last_owner: 409,
+  subscription_active: 409,
 };
 
 export class ApiError extends Error {

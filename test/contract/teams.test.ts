@@ -4,7 +4,6 @@
 // mock's refusal of the slug "constructor", which guards the mock's object-keyed state and is no API rule.
 import assert from "node:assert/strict";
 import { assertMatchesContract } from "../../src/contract/openapi.js";
-import { emptyBilling } from "../../src/domain/billing.js";
 import { personalSlug } from "../../src/domain/personal.js";
 import { startTestServer, USERS, type TestServer } from "../support/server.js";
 
@@ -238,7 +237,7 @@ test("roles change, and a team always keeps an owner", async () => {
   assert.equal((await call("PATCH", member("solo", "user:user_1"), MEMBER, { token: USERS.solo.token, body: { role: "admin" } })).status, 422);
 });
 
-test("delete is refused while the team has monitors or a live subscription, and removes everything else", async () => {
+test("delete is refused while the team has monitors, and removes everything else", async () => {
   await create({ name: "Solo" });
   const tok = await tokenFor("solo");
   const inv = await invite("solo");
@@ -249,12 +248,7 @@ test("delete is refused while the team has monitors or a live subscription, and 
   assert.equal(busy.body.error.code, "team_not_empty");
   mock.seedMonitors("solo", []);
 
-  const billing = { ...emptyBilling("solo"), customerId: "cus_1", ownerSubscriptionId: "sub_1", version: 3 };
-  mock.stores.teams.billing.set("solo", { ...billing, ownerStatus: "active" });
-  assert.equal((await call("DELETE", "/v1/teams/solo", TEAM)).status, 409);
-  // An upgrade in progress is covered with a real Checkout attempt in teams-billing.test.ts.
-  mock.stores.teams.billing.set("solo", { ...billing, ownerStatus: "canceled" });
-
+  // Subscriptions: team-delete.test.ts. An upgrade in progress, with a real Checkout attempt: teams-billing.test.ts.
   assert.equal((await call("DELETE", "/v1/teams/solo", TEAM)).status, 204);
   assert.equal((await call("GET", "/v1/teams/solo/members", MEMBERS)).status, 404);
   assert.equal((await call("GET", "/v1/me", "/v1/me", { token: tok.token })).status, 401);

@@ -178,6 +178,23 @@ describe("alert router", () => {
     assert.equal(h.historyOf("acme").length, 2);
   });
 
+  it("records nothing for a deleted team, but records for a deleted monitor and when the lookup fails", async () => {
+    const h = await harness({ teams: acme });
+    h.channels.deleted.add("gone");
+    const res = await h.router(sqsEvent(alert({ team_id: "gone" }), alert({ monitor: "pruned" })));
+    assert.deepEqual(res.batchItemFailures, []);
+    assert.equal(h.historyOf("gone").length, 0);
+    assert.equal(h.historyOf("acme").length, 1);
+    assert.equal(h.http.calls.length, 0);
+    for (const method of ["monitorChannels", "teamDeleted"] as const) {
+      const f = await harness({ teams: acme });
+      Object.assign(f.channels, { [method]: () => Promise.reject(new Error("throttled")) });
+      const e = sqsEvent(alert({ monitor: "pruned" }));
+      assert.deepEqual((await f.router(e)).batchItemFailures, [{ itemIdentifier: e.Records[0].messageId }]);
+      assert.equal(f.historyOf("acme").length, 1);
+    }
+  });
+
   it("defers deliveries to the retry queue when the invocation is out of time", async () => {
     const h = await harness({ teams: acme });
     h.http.discordOk(DISCORD_A).route(SLACK_A, ok).route(HOOK_A, ok);

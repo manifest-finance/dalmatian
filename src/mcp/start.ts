@@ -1,9 +1,10 @@
 // The page an agent is told to read first: "Read <publicUrl>/start.md and follow it to set me up
-// with Dalmatian." It is public and carries no secret, as are /llms.txt and the /get-started.md redirect. start.md sits beside this module in source
+// with Dalmatian." It is public and carries no secret, as are /llms.txt and the redirects /get-started.md and /auth.md. start.md sits beside this module in source
 // and beside the bundle when deployed (scripts/build.ts).
 import { readFileSync } from "node:fs";
 import type { ApiResponse } from "../app.js";
 import type { McpConfig } from "./front.js";
+import { CONNECTOR_NAME } from "./name.js";
 import { API_SOURCE, ENGINE_SOURCE } from "./source.js";
 
 const llms = (url: string) => `# Dalmatian
@@ -45,11 +46,20 @@ export function movedToStart(config: Pick<McpConfig, "publicUrl">): ApiResponse 
   return { status: 301, headers: { location: `${config.publicUrl}/start.md`, ...HEADERS }, body: "" };
 }
 
+/** The guide to accounts and tokens, which the website publishes. */
+export const AUTH_GUIDE = "https://usedalmatian.com/auth.md";
+
+/** An agent that has only this host's address looks for the guide here too. There is one copy, on the website. */
+export function authGuide(): ApiResponse {
+  return { status: 301, headers: { location: AUTH_GUIDE, ...HEADERS }, body: "" };
+}
+
 /** Throws when start.md cannot be read; the front logs that and answers its JSON error. */
 export function startPage(config: Pick<McpConfig, "publicUrl" | "authkitDomain">): ApiResponse {
   // Functions, so a "$" in a configured value is not read as a replacement pattern.
   const body = readFileSync(new URL("./start.md", import.meta.url), "utf8")
     .replaceAll("{{url}}", () => config.publicUrl)
+    .replaceAll("{{connector_name}}", CONNECTOR_NAME)
     .replaceAll("{{sign_in_url}}", () => config.authkitDomain);
   return {
     status: 200,

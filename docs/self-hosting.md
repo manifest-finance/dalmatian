@@ -119,16 +119,18 @@ Keep yours out of any workflow that runs for pull requests from forks.
 
 ## Parameters
 
-`infra/account` creates each of these as an SSM SecureString under `alias/lookout-<env>-parameters`, and does not
-manage the value of the ones you set by hand. The key policy refuses the deploy role.
+`infra/account` creates each of these, except the WorkOS key, as an SSM SecureString under
+`alias/lookout-<env>-parameters`, and does not manage the value of the ones you set by hand. The key policy refuses the
+deploy role.
 
-| Parameter                                  | Value                                                           |
-| ------------------------------------------ | --------------------------------------------------------------- |
-| `/lookout-<env>/api/secret-key`            | The API's data key. Generated; leave it alone                   |
-| `/lookout-<env>/engine/rpc-url`            | The Ethereum RPC URL. Set by hand; read when the engine starts  |
-| `/lookout-<env>/ops/discord-webhook`       | Optional. A Discord webhook for alarms, set by hand             |
-| `/lookout-<env>/api/stripe-api-key`        | With Stripe: the API's restricted key, set by hand              |
-| `/lookout-<env>/api/stripe-webhook-secret` | With Stripe: the endpoint's signing secret, written by OpenTofu |
+| Parameter                                  | Value                                                                                   |
+| ------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `/lookout-<env>/api/secret-key`            | The API's data key. Generated; leave it alone                                           |
+| `/lookout-<env>/engine/rpc-url`            | The Ethereum RPC URL. Set by hand; read when the engine starts                          |
+| `/lookout-<env>/ops/discord-webhook`       | Optional. A Discord webhook for alarms, set by hand                                     |
+| `/lookout-<env>/api/stripe-api-key`        | With Stripe: the API's restricted key, set by hand                                      |
+| `/lookout-<env>/api/stripe-webhook-secret` | With Stripe: the endpoint's signing secret, written by OpenTofu                         |
+| `/lookout-<env>/api/workos-api-key`        | With WorkOS: the API key for [account deletion](#account-deletion). You create this one |
 
 Set one without leaving the value in your shell history, and always name the key, or SSM may re-encrypt the value
 under the account's default key, which the service cannot read:
@@ -156,10 +158,41 @@ For the MCP endpoint, set `mcp_authkit_domain` and, in WorkOS:
 
 Repeat 2 and 3 when the public API URL changes.
 
+With the MCP endpoint on, `GET /` links `/start.md` and `/auth.md`. Both are written for the hosted service, and the second
+redirects to its website. For your own agents, change `src/mcp/start.md` and `AUTH_GUIDE` in `src/mcp/start.ts`.
+
 Sign-up without an account (`max_unclaimed_teams` above 0) lets an agent open a team that a person claims within 14
 days. Claiming needs WorkOS sign-up open to any email address.
 
 `npm run check:workos` checks a sign-in environment end to end; [configuration.md](configuration.md#identity-environments) describes it.
+
+### Account deletion
+
+`DELETE /v1/me` closes a person's account and deletes their WorkOS user last, so it needs a WorkOS API key. Without one it
+answers `503` and deletes nothing. Every other route works without it.
+
+1. In the WorkOS dashboard, create an API key in the environment people sign in to. It can delete users, so keep it only in
+   the parameter.
+2. Check it by asking for your own user. `200` is right, `404` means the key is for another environment, and `401` that the
+   key is wrong.
+
+   ```sh
+   read -rs KEY
+   printf 'header = "Authorization: Bearer %s"' "$KEY" |
+     curl -s -o /dev/null -w '%{http_code}\n' -K - https://api.workos.com/user_management/users/<your user id>
+   unset KEY
+   ```
+
+3. Write it to `/lookout-<env>/api/workos-api-key` with the command in [Parameters](#parameters). The API reads it for each
+   deletion, so setting or replacing it needs no deploy and no restart.
+4. If it replaces another key, revoke the old one in WorkOS.
+
+If the API's log says `account deletion: WorkOS has no such user`, the key is for another environment or the user was
+already deleted in WorkOS. Nothing was deleted. Do not delete users in the WorkOS dashboard to close an account: their
+data stays, and they can no longer sign in to delete it.
+
+With another issuer, the route needs no key: it deletes the person's data and leaves the user at your provider to you. The
+exception is an issuer whose user ids look like WorkOS's (`user_` and then only letters and digits), where it answers `503`.
 
 ## Stripe
 
@@ -188,6 +221,11 @@ Then:
 `checkout_paused = true` stops new checkouts and leaves the billing portal and webhook working. Removing
 `billing_return_url` also breaks the portal, so prefer the first.
 
+Keep billing on for deletions too. The first upgrade a team starts gives it a Stripe customer. From then on, deleting the
+team, or closing the account of its only member, asks Stripe which subscriptions have not ended, even if all ended long
+ago. Without `billing_return_url`, or without an API key that works, it answers `503` and deletes nothing. To stop selling
+plans, set `checkout_paused = true` and keep both. Teams that never started an upgrade are not affected.
+
 ### Stripe mode
 
 `stripe_modes` in `infra/account/terraform.tfvars` and `stripe_mode` in the environment's settings must agree. Keys
@@ -197,7 +235,8 @@ mode its objects were created in and refuses a plan that flips it in place.
 #### Switching an environment to live mode
 
 1. Remove `billing_return_url` and apply the stack. Wait 90 minutes for open checkouts to expire, cancel every
-   subscription in the old mode, and check that the webhook deliveries succeeded.
+   subscription in the old mode, and check that the webhook deliveries succeeded. Until step 4 is done, deleting a team
+   that has a Stripe customer answers `503`.
 2. Remove the environment from `stripe_environments` and apply the account root with the **old** mode's key. Check
    that `tofu state list` shows no Stripe object for it except `module.stripe_mode`. If Stripe refuses to
    deactivate its default portal configuration, take that one object out of state.

@@ -51,6 +51,9 @@ export interface ChannelRoute {
   secret: string;
 }
 
+/** The fixed window test alert sends are counted in (TeamStore.takeTestSend): one minute, aligned to the epoch. */
+export const TEST_SEND_WINDOW_MS = 60_000;
+
 /** "limit": the team already has MAX_CHANNELS_PER_TEAM channels. */
 /** "gone": the team was deleted, checked in the same write, so no secret lands on a tombstone. */
 export type AddChannelOutcome = "created" | "exists" | "limit" | "gone";
@@ -80,16 +83,35 @@ export interface TeamManagementStore {
   /**
    * Deletes the team, on condition that its revision is still `revision`, it has no monitors, its billing
    * version is still `billingVersion` (the caller has checked that no subscription is live and no upgrade is in
-   * progress at that version) and the actor still owns it. Deletion keeps a tombstone at the slug and removes the
-   * members, invites and channels; the caller revokes the team's tokens. "conflict": a condition failed; nothing
-   * was deleted.
+   * progress at that version) and the actor still owns it. Deletion keeps a tombstone at the slug, without monitors
+   * or channels, which hides the team at once. The caller then revokes the team's tokens and calls
+   * clearDeletedTeam, in that order, so that a failure in between leaves the team in deletedTeams for a retry.
+   * "conflict": a condition failed; nothing was deleted.
+   *
+   * It moves the billing version, so a sync that read the state before the tombstone cannot commit after it.
+   *
+   * `forget` (account deletion) also leaves the tombstone without the team's name and creator, so it keeps
+   * only what holds the slug, and drops the billing email in the same write. `onlyMember` answers "conflict" when
+   * any other person or organization belongs to the team at the membership the delete commits on, so a person who
+   * joined a moment ago never loses the team.
    */
   deleteTeam(
     slug: string,
     revision: number,
     billingVersion: number,
     actor: Actor,
+    opts?: { forget?: boolean; onlyMember?: string },
   ): Promise<"deleted" | "conflict" | "forbidden">;
+  /**
+   * The deleted teams that still hold the principal's member item, because the delete stopped before
+   * clearDeletedTeam finished, and those of `slugs` that are deleted. Never a team that exists.
+   */
+  deletedTeams(principal: string, slugs?: string[]): Promise<string[]>;
+  /**
+   * Removes a deleted team's invites, then its people and organizations, `last` after every other, so that person
+   * still finds it with deletedTeams after a failure. Nothing for a team that is not deleted. Safe to repeat.
+   */
+  clearDeletedTeam(slug: string, last?: string): Promise<void>;
   /** The team's people and organizations (not team tokens), ordered by principal. */
   members(slug: string): Promise<MemberRecord[]>;
   /** "last_owner": the change would leave the team with no person as owner. Checked atomically with ownership. */
@@ -139,7 +161,7 @@ export interface TeamStore extends TeamManagementStore {
   getTeam(slug: string, principals: string[]): Promise<Team | null>;
   /**
    * Whether any team is stored at the slug, whoever its members are. Principal-free:
-   * only the personal-team fallback calls it, to tell "nothing here yet" from
+   * only the personal-team fallback and account deletion call it, to tell "nothing here yet" from
    * "someone else's team", which getTeam deliberately does not distinguish.
    */
   teamExists(slug: string): Promise<boolean>;
@@ -158,6 +180,14 @@ export interface TeamStore extends TeamManagementStore {
    * never a customer-facing handler.
    */
   monitorRoutes(slug: string, monitor: string): Promise<ChannelRoute[] | null>;
+  /** Whether the team was deleted, for the alert path: false for a slug where nothing was ever stored. */
+  teamDeleted(slug: string): Promise<boolean>;
+  /**
+   * Counts one test alert (POST /v1/teams/{team}/channels/{name}/test) against the team's fixed one-minute
+   * window that holds `at` (TEST_SEND_WINDOW_MS): false, with nothing counted, when the team has already sent `max`
+   * in that window. Checked atomically, so concurrent sends cannot pass the limit together.
+   */
+  takeTestSend(slug: string, at: number, max: number): Promise<boolean>;
   /**
    * Replaces the monitor set and increments the revision, only if the revision is
    * still `baseRevision`, every channel the monitors name still exists and the
@@ -197,10 +227,10 @@ export interface TeamStore extends TeamManagementStore {
   ): Promise<"created" | "ip_limit" | "cap">;
   /**
    * One transaction, valid only while the team is live, its plan is "unclaimed" and `tokenId` is an unrevoked token of
-   * this team (a ConditionCheck on the token item inside the transaction, so a concurrent revoke cannot slip past):
-   * add user:<person> as owner, set created_by = person, set plan and limit, remove claim_by and delete_at, count the
-   * team toward `person`'s created teams (refusing at maxCreated), decrement the unclaimed counter, and set the billing
-   * base and advance the billing version exactly as putTeam does.
+   * this team (checked inside the transaction, so a concurrent revoke cannot slip past): add user:<person> as owner,
+   * set created_by = person, set plan and limit, remove claim_by and delete_at, revoke every live token of the team
+   * at `at` as revokeToken does, count the team toward `person`'s created teams (refusing at maxCreated), decrement the
+   * unclaimed counter, and set the billing base and advance the billing version exactly as putTeam does.
    */
   claimTeam(
     slug: string,
@@ -218,9 +248,17 @@ export interface TeamStore extends TeamManagementStore {
   /**
    * The end state deleteTeam leaves (tombstone, members and channels removed), with no actor: valid only while the
    * plan is "unclaimed", the team is due at `now`, revision is `revision` and monitors are empty. Decrements the
-   * unclaimed counter.
+   * unclaimed counter. The tombstone is marked, so pendingRemovals lists it until removalDone.
    */
   removeUnclaimedTeam(slug: string, revision: number, now: number): Promise<"removed" | "conflict">;
+  /**
+   * The teams removeUnclaimedTeam deleted that removalDone has not been called for, with the time of their tombstone.
+   * No person can send their delete again, so this is how the sweep finds one that still holds alerts or tokens. A
+   * filtered scan.
+   */
+  pendingRemovals(): Promise<{ slug: string; deletedAt: number }[]>;
+  /** Nothing of a removed team is left to delete: pendingRemovals stops listing it. */
+  removalDone(slug: string): Promise<void>;
 }
 
 /**
@@ -346,6 +384,12 @@ export interface AlertStore {
   forgetLastAlerts(team: string, monitors: string[]): Promise<void>;
   /** Written by the alert path; not reachable over HTTP. Idempotent: recording the same alert again is a no-op. */
   record(team: string, alert: Alert): Promise<void>;
+  /**
+   * Deletes every alert of the team (its deletion, or its account's), those past the retention that still wait for the
+   * table's TTL included, and every date recordLastAlert stored, which never expires; returns how many items. Safe to
+   * repeat. Once `stop` answers true it ends after the page it is on, and leaves the rest for another call.
+   */
+  deleteAll(team: string, stop?: () => boolean): Promise<number>;
 }
 
 export interface TokenStore {
@@ -385,6 +429,11 @@ export interface CompileStatus {
    */
   omitted?: string[];
   teamWide?: boolean;
+  /**
+   * When the compiler wrote this record for `version` (ISO 8601). Absent on records written before the compiler
+   * recorded clean compiles too.
+   */
+  compiledAt?: string;
 }
 
 /** At most this many errors are kept per team, each reason cut to MAX_COMPILE_REASON characters. */
@@ -398,7 +447,10 @@ export const MAX_COMPILE_REASON = 1000;
 export const MAX_COMPILE_ERROR_BYTES = 100 * 1024;
 
 export interface CompileStatusStore {
-  /** The team's latest compile errors on the network, or null when the compiler left none of its monitors out. */
+  /**
+   * The compiler's latest record for the team on the network (errors empty when it left nothing out), or null when
+   * there is none: the team has not been compiled on the network since the compiler began recording clean compiles.
+   */
   get(team: string, network: string): Promise<CompileStatus | null>;
   /**
    * Written by the compiler after each publish: every team in `statuses` gets that record, and every other
@@ -453,6 +505,7 @@ export function cappedStatus(s: CompileStatus): CompileStatus {
     errors,
     omitted: [...omitted].sort(),
     teamWide: s.teamWide === true || s.errors.some((e) => e.monitor === null),
+    ...(s.compiledAt === undefined ? {} : { compiledAt: s.compiledAt }),
   };
 }
 
@@ -533,6 +586,11 @@ export interface BillingStore {
    * transition outside SYNC_TRANSITIONS.
    */
   commitSync(team: string, commit: SyncCommit): Promise<"committed" | "conflict">;
+  /**
+   * Removes the billing email from the team's billing item (account deletion), with a versioned write that
+   * keeps the Customer id; a no-op when there is no item or no email.
+   */
+  clearBillingEmail(team: string): Promise<void>;
   /** Removes a pending action the webhook has carried out, with a versioned write; a no-op if it is not pending. */
   completeAction(team: string, action: PendingAction): Promise<void>;
   getCleanup(subscriptionId: string): Promise<CleanupRow | null>;
@@ -570,6 +628,11 @@ export interface FeedbackStore {
    * two writes are not one transaction, so a retried count can skip a position; the count only bounds email.
    */
   submitGap(record: FeedbackRecord): Promise<number | { failed: unknown }>;
+  /**
+   * Deletes the team's stored submissions (account deletion): those `submittedBy` sent, or every one when it
+   * is null. The day counters are left to expire. Returns how many; safe to repeat.
+   */
+  deleteSubmissions(team: string, submittedBy: string | null): Promise<number>;
 }
 
 export interface Stores {

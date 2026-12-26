@@ -274,6 +274,98 @@ for (const backend of backends) {
       });
     });
 
+    // Account deletion.
+    describe("after account deletion", () => {
+      /** Tombstones the team as DELETE /v1/me does, through its sole owner. */
+      const tombstone = async () => {
+        const o = `user:u_${randomBytes(4).toString("hex")}`;
+        await stores.teams.addMember(slug, o);
+        const t = (await stores.teams.getTeam(slug, [o]))!;
+        const v = (await billing().get(slug)).version;
+        const actor = { user: o, principals: [o] };
+        assert.equal(await stores.teams.deleteTeam(slug, t.revision, v, actor, { forget: true }), "deleted");
+      };
+
+      it("clearBillingEmail removes only the billing email, once, and writes nothing for a team never billed", async () => {
+        const { sub } = await takeover();
+        const before = await billing().get(slug);
+        assert.equal(before.billingEmail, "payer@example.com");
+        await billing().clearBillingEmail(slug);
+        const after = await billing().get(slug);
+        assert.deepEqual(after, { ...before, billingEmail: null, version: before.version + 1 });
+        assert.equal(after.ownerSubscriptionId, sub.id);
+        await billing().clearBillingEmail(slug);
+        assert.equal((await billing().get(slug)).version, before.version + 1);
+        const never = `never-${slug}`;
+        await billing().clearBillingEmail(never);
+        assert.deepEqual(await billing().get(never), emptyBilling(never));
+      });
+
+      it("a sync for a tombstoned team answers no_team and writes nothing, so no plan comes back", async () => {
+        const { sub } = await takeover();
+        await billing().clearBillingEmail(slug);
+        await tombstone();
+        const before = await billing().get(slug);
+        assert.equal((await billing().syncState(slug)).team, null);
+        const r = await sync(snapshot({ id: sub.id, status: "canceled", billingEmail: "payer@example.com" }));
+        assert.equal(r.outcome, "no_team");
+        assert.deepEqual(await billing().get(slug), before);
+      });
+
+      it("a sync that read the state before the tombstone writes nothing after it, not even the billing email", async () => {
+        const { sub } = await takeover();
+        const ended = snapshot({ id: sub.id, status: "canceled", billingEmail: "payer@example.com" });
+        await sync(ended);
+        await billing().clearBillingEmail(slug);
+        let deleted: unknown;
+        const r = await syncSubscription(
+          billing(),
+          slug,
+          async () => {
+            // The tombstone lands while this sync is asking Stripe.
+            if (deleted === undefined) {
+              await tombstone();
+              deleted = await billing().get(slug);
+            }
+            return ended;
+          },
+          () => T0 + 5_000,
+        );
+        assert.equal(r.outcome, "no_team");
+        assert.deepEqual(await billing().get(slug), deleted);
+        assert.equal((await billing().get(slug)).billingEmail, null);
+      });
+
+      it("the tombstone itself drops a billing email that a sync wrote back after it was cleared", async () => {
+        const { sub } = await takeover();
+        await billing().clearBillingEmail(slug);
+        await sync(snapshot({ id: sub.id, status: "unpaid", billingEmail: "payer@example.com" }));
+        const before = await billing().get(slug);
+        assert.equal(before.billingEmail, "payer@example.com");
+        await tombstone();
+        assert.deepEqual(await billing().get(slug), { ...before, billingEmail: null, version: before.version + 1 });
+      });
+
+      it("a commit that writes a plan onto a tombstoned team conflicts and writes nothing", async () => {
+        await tombstone();
+        const b = await billing().get(slug);
+        const r = await billing().commitSync(slug, {
+          expectedVersion: b.version,
+          decision: {
+            billing: { ...b, version: b.version + 1, plan: "pro" },
+            team: { plan: "pro", limit: PRO.limit },
+            attempt: null,
+            cleanup: null,
+            fences: [],
+          },
+          now: T0 + 5_000,
+        });
+        assert.equal(r, "conflict");
+        assert.deepEqual(await billing().get(slug), b);
+        assert.equal((await billing().syncState(slug)).team, null);
+      });
+    });
+
     describe("reservation", () => {
       it("writes the attempt as reserving with its frozen request, and names it as the current attempt", async () => {
         await billing().setCustomer(slug, "cus_1");

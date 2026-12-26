@@ -2,7 +2,7 @@
 // health status derives from it (src/engine/health.ts).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { engineHealth, engineMonitorProblem } from "../../src/engine/health.js";
+import { engineBehind, engineHealth, engineMonitorProblem } from "../../src/engine/health.js";
 import { createRelayHandler, MAX_STATUS_FILE_BYTES, relayConfig } from "../../src/engine/relay.js";
 import { parseEngineStatus, type EngineStatusFile } from "../../src/engine/status-file.js";
 import { silentLogger } from "../../src/log.js";
@@ -18,6 +18,28 @@ const file = (patch: (f: any) => void = () => {}): EngineStatusFile => {
   return parseEngineStatus(JSON.stringify(f));
 };
 const record = (status: EngineStatusFile): EngineStatusRecord => ({ network: NET, relayedAt: WRITTEN, status });
+
+describe("engineBehind", () => {
+  const running = (version: string) => {
+    const s = file();
+    return new Map([[NET, { ...s, rules: { ...s.rules, active: { ...s.rules.active, version } } }]]);
+  };
+
+  it("is true only when the engine runs an older version, or boot", () => {
+    assert.equal(engineBehind(NET, "v8", running("v7")), true);
+    assert.equal(engineBehind(NET, "v1", running("boot")), true);
+    assert.equal(engineBehind(NET, "v7", running("v7")), false);
+    assert.equal(engineBehind(NET, "v6", running("v7")), false);
+    assert.equal(engineBehind("other_network", "v8", running("v7")), false, "no fresh status for the network");
+  });
+
+  it("claims nothing when either version cannot be read", () => {
+    for (const version of ["latest", "v0", "v01", ""]) {
+      assert.equal(engineBehind(NET, version, running("v7")), false, `compiled version ${JSON.stringify(version)}`);
+      assert.equal(engineBehind(NET, "v8", running(version)), false, `engine version ${JSON.stringify(version)}`);
+    }
+  });
+});
 
 describe("engine status file", () => {
   it("parses the schema 1 file the engine writes", () => {

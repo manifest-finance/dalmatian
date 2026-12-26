@@ -15,7 +15,7 @@ export interface PublicInfo {
   /** This API's public URL, with no trailing slash; never derived from a request. */
   url: string;
   networks: string[];
-  /** Whether src/mcp/front.ts serves /mcp, /connect, /start.md and /llms.txt. */
+  /** Whether src/mcp/front.ts serves /mcp, /connect, /start.md, /llms.txt and /auth.md. */
   mcp: boolean;
   /** Whether POST /v1/signup opens accounts. */
   signup: boolean;
@@ -38,6 +38,10 @@ export function indexDocument(info: PublicInfo) {
         ? {
             docs: link("/start.md", "How an agent sets a person up, as Markdown. Read this first."),
             llms: link("/llms.txt", "The same entry point in the llms.txt format."),
+            auth: link(
+              "/auth.md",
+              "How an agent opens an account, signs a person in and handles a token, as Markdown.",
+            ),
           }
         : {}),
       openapi: link("/openapi.json", "The OpenAPI 3.1 description of this API."),
@@ -168,9 +172,9 @@ const PREFLIGHT_HEADERS = {
 /**
  * The headers of the app's "no route" answer. A page on another site may read it for a GET without credentials, so an
  * agent that guessed an address sees a 404 and not a network failure.
- * Only for a path of one segment, such as /pricing. Every route of that shape is public, so the header gives nothing
- * away. Deeper paths are all left alike: a header on /webhooks/x and none on
- * /webhooks/stripe would show which of the two exists.
+ * Only for a path of one segment, such as /pricing. Anyone can already know which routes of that shape exist, even
+ * /mcp, which needs a sign-in, so the header gives nothing away. Deeper paths are all left alike: a header on
+ * /webhooks/x and none on /webhooks/stripe would show which of the two exists.
  */
 export function noRouteHeaders(req: ApiRequest, otherMethodExists: boolean): Record<string, string> {
   const credentials = req.headers.authorization !== undefined || req.headers.cookie !== undefined;

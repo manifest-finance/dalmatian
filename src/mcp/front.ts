@@ -1,6 +1,6 @@
 // What the MCP server adds in front of the control plane: the MCP endpoint, the
-// metadata that tells a client where to sign in, the /connect pages, /start.md and /llms.txt. Every other request
-// goes to the app unchanged.
+// metadata that tells a client where to sign in, the /connect pages, /start.md, /llms.txt and the redirects
+// /get-started.md and /auth.md. Every other request goes to the app unchanged.
 // None of this is in api/openapi.yaml, which is the CLI's contract.
 import type { ApiRequest, ApiResponse, AppAs } from "../app.js";
 import type { TokenVerifier } from "../auth/verifier.js";
@@ -9,8 +9,9 @@ import type { Logger } from "../log.js";
 import type { Stores } from "../store/types.js";
 import { createConnectPages, type Matched } from "./connect.js";
 import { failedPage } from "./html.js";
+import { CONNECTOR_NAME } from "./name.js";
 import { createMcpServer } from "./server.js";
-import { llmsPage, movedToStart, startPage } from "./start.js";
+import { authGuide, llmsPage, movedToStart, startPage } from "./start.js";
 
 export interface McpConfig {
   /** This API's public URL, with no trailing slash; the MCP endpoint is <publicUrl>/mcp. */
@@ -76,12 +77,14 @@ export function createFront(deps: FrontDeps): Handler {
     "/start.md": async () => startPage(config),
     "/llms.txt": async () => llmsPage(config),
     "/get-started.md": async () => movedToStart(config),
+    "/auth.md": async () => authGuide(),
   };
 
   return async (req) => {
     if (req.method === "GET" && (req.path === METADATA || req.path === `${METADATA}/mcp`)) {
       return json(200, {
         resource: `${config.publicUrl}/mcp`,
+        resource_name: CONNECTOR_NAME,
         authorization_servers: [config.authkitDomain],
         bearer_methods_supported: ["header"],
       });

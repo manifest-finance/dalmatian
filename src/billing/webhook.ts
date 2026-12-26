@@ -270,6 +270,16 @@ export function createBillingSync(deps: { store: BillingStore; logger: Logger; n
 
   return {
     syncFlow: (stripe: StripeClient, team: string, subscriptionId: string) => syncFlow(stripe, team, subscriptionId),
+    /**
+     * Runs the team's queued pendingActions now, as the next sync would (team and account deletion: a
+     * tombstone is never synced again). Each action is idempotent and leaves the queue only once done; any failure
+     * throws RetryLater after trying the rest, and keeps that action queued for a retry. Returns how many ran.
+     */
+    runPendingActions: async (stripe: StripeClient, team: string): Promise<number> => {
+      const pending = (await store.get(team)).pendingActions;
+      if (pending.length) await runFollowUps(stripe, team, pending, 0);
+      return pending.length;
+    },
   };
 }
 

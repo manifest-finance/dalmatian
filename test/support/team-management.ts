@@ -96,6 +96,7 @@ export function teamManagementStoreTests(stores: () => Stores) {
     assert.equal(await teams().createInvite(inv, 50, now, as(o)), "created");
     assert.equal(await teams().deleteTeam(slug, 2, 0, as(o)), "deleted");
     assert.equal(await teams().deleteTeam(slug, 2, 0, as(o)), "conflict", "already deleted");
+    await teams().clearDeletedTeam(slug, o);
     assert.equal(await teams().getTeam(slug, [o]), null);
     assert.deepEqual(await teams().listTeams([o]), []);
     assert.deepEqual(await teams().members(slug), []);
@@ -261,6 +262,43 @@ export function teamManagementStoreTests(stores: () => Stores) {
     assert.equal((await teams().getTeam(slug, [a]))?.name, "Team");
     // Leaving as oneself needs no ownership.
     assert.equal(await teams().removeMember(slug, b, as(b)), "removed");
+  });
+
+  it("deletes a team of one only while nobody else belongs to it, with onlyMember", async () => {
+    const { slug, owner: o } = await created();
+    const org = `org:org_${rand()}`;
+    const v = (await stores().billing.get(slug)).version;
+    await stores().teams.addMember(slug, org);
+    assert.equal(await teams().deleteTeam(slug, 0, v, as(o), { onlyMember: o }), "conflict");
+    assert.ok(await teams().getTeam(slug, [org]));
+    assert.equal(await teams().removeMember(slug, org, as(o)), "removed");
+    assert.equal(await teams().deleteTeam(slug, 0, v, as(o), { onlyMember: o }), "deleted");
+  });
+
+  it("names a deleted team to its members until it is cleared, and never a team that exists", async () => {
+    const { slug, owner: o } = await created();
+    const { slug: other } = await created();
+    const b = owner();
+    const inv = invite(slug);
+    assert.equal(await teams().createInvite(inv, 50, now, as(o)), "created");
+    const joining = invite(slug);
+    assert.equal(await teams().createInvite(joining, 50, now, as(o)), "created");
+    assert.equal(await teams().acceptInvite(joining, as(b), now), "joined");
+    assert.deepEqual(await teams().deletedTeams(o, [slug, other, "never-stored"]), []);
+    // Clearing is for deleted teams only.
+    await teams().clearDeletedTeam(slug, o);
+    assert.equal((await teams().members(slug)).length, 2);
+    assert.equal(await teams().deleteTeam(slug, 0, (await stores().billing.get(slug)).version, as(o)), "deleted");
+    assert.deepEqual(await teams().deletedTeams(o), [slug]);
+    assert.deepEqual(await teams().deletedTeams(b), [slug]);
+    assert.deepEqual(await teams().listTeams([o]), []);
+    await teams().clearDeletedTeam(slug, o);
+    await teams().clearDeletedTeam(slug, o);
+    assert.deepEqual(await teams().members(slug), []);
+    assert.equal(await teams().getInvite(inv.id), null);
+    assert.deepEqual(await teams().deletedTeams(o), []);
+    // Named directly, a deleted slug still answers.
+    assert.deepEqual(await teams().deletedTeams(o, [slug, other]), [slug]);
   });
 
   it("lets a person leave only as their own user, never as the organization they came through", async () => {
