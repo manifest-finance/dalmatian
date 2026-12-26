@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import type { ApiResponse } from "../app.js";
 import type { ChannelType } from "../domain/types.js";
 import { LINK_MINUTES } from "../store/types.js";
+import { CONNECTOR_NAME } from "./name.js";
 import { API_SOURCE, ENGINE_SOURCE } from "./source.js";
 
 const ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -38,7 +39,6 @@ button{border-color:#0467D6;background:#0467D6;color:#fff;cursor:pointer}
 :focus-visible{outline:2px solid #0467D6;outline-offset:2px}
 .error{color:#C93500}
 ol{padding-left:22px;display:flex;flex-direction:column;gap:12px;color:#000}
-.note{border-top:1px solid #C7C7C7;padding-top:20px}
 footer{max-width:560px;margin:0 auto;padding:0 16px 40px;color:#6B6B6B}
 `;
 const SCRIPT = `
@@ -53,7 +53,10 @@ button.addEventListener("click", async () => {
 // Stripe product image (docs/assets/dalmatian-icon-512.png). Inline, so the page still loads nothing.
 const LOGO = `<svg aria-hidden="true" width="28" height="28" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#17160F"/><circle cx="16" cy="16" r="11.5" fill="#F2F0EB"/><ellipse cx="12" cy="12.2" rx="3.7" ry="3" transform="rotate(-20 12 12.2)" fill="#17160F"/><ellipse cx="21" cy="19.6" rx="3.2" ry="3.9" transform="rotate(15 21 19.6)" fill="#17160F"/><ellipse cx="11.6" cy="21.2" rx="2.1" ry="1.6" transform="rotate(-10 11.6 21.2)" fill="#17160F"/><circle cx="19.2" cy="10.4" r="2.3" fill="#E9A23B"/></svg>`;
 
-const FOOTER = `<footer>Source code: <a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0), <a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)</footer>`;
+/** A link to another site. It opens in a new tab, so that the steps or a half-filled form stay open here. */
+const external = (href: string, text: string) => `<a href="${esc(href)}" target="_blank" rel="noopener">${text}</a>`;
+
+const FOOTER = `<footer>Source code: ${external(ENGINE_SOURCE, "engine")} (AGPL-3.0), ${external(API_SOURCE, "API")} (PolyForm Shield 1.0.0)</footer>`;
 
 const hash = (s: string) => `'sha256-${createHash("sha256").update(s).digest("base64")}'`;
 let css: { text: string; hash: string } | undefined;
@@ -187,13 +190,20 @@ export const billingReturnPage = () =>
     `<p>Stripe has sent you back to Dalmatian. Return to your terminal or to Claude: Dalmatian shows the result there once Stripe has recorded it.</p><p>You can close this page.</p>`,
   );
 
+/**
+ * Claude's install link for a connector outside its directory: it opens the form with the name and address filled in.
+ * https://claude.com/docs/connectors/building/directory-vs-custom
+ */
+const installLink = (page: "customize" | "admin-settings", address: string) =>
+  `https://claude.ai/${page}/connectors?modal=add-custom-connector&connectorName=${encodeURIComponent(CONNECTOR_NAME)}&connectorUrl=${encodeURIComponent(address)}`;
+
 export const guidePage = (address: string) =>
   page(
     200,
     "Connect Dalmatian to Claude",
-    `<p>Then ask for an alert in plain words. You do this once, in Claude on the web.</p>
+    `<p>Then ask for an alert in plain words. You do this once.</p>
 <div class="card"><label for="address">Dalmatian address</label><input id="address" readonly value="${esc(address)}"><button type="button" id="copy">Copy address</button></div>
-<ol><li>Open <a href="https://claude.ai/customize/connectors">Connectors in Claude</a>.</li><li>Choose <b>Add</b>, then <b>Add custom connector</b>.</li><li>Paste the address and choose <b>Continue</b>. Keep the options marked Detected, then choose <b>Add</b>.</li><li>Choose <b>Connect</b> and sign in to Dalmatian.</li><li>In a chat, open <b>+</b>, then <b>Connectors</b>, and turn Dalmatian on.</li></ol>
-<p class="note"><b>On a Claude Team or Enterprise plan,</b> an Owner adds the address once under Organization settings, then Connectors. After that, find Dalmatian in your own connectors and choose Connect.</p>`,
+<p><b>On a Claude Team or Enterprise plan,</b> an Owner first adds it for everyone in ${external(installLink("admin-settings", address), "Organization settings")}, with the same name and address. After that, find ${CONNECTOR_NAME} in ${external("https://claude.ai/customize/connectors/yours", "your own connectors")} and start at step 3.</p>
+<ol><li>Open ${external(installLink("customize", address), "Connectors in Claude")}. It opens in a new tab, with the name and address filled in. If they are not, choose <b>Add</b>, then <b>Add custom connector</b>, and paste the address.</li><li>Choose <b>Continue</b> if you see it, and keep the options marked Detected. Check that the name is <b>${CONNECTOR_NAME}</b>, or change it, then choose <b>Add</b>.</li><li>Choose <b>Connect</b> and sign in to Dalmatian.</li><li>Start a new chat. ${CONNECTOR_NAME} should already be on. To check, choose <b>+</b>, then <b>Plugins</b> if you see it, then <b>Connectors</b>.</li></ol>`,
     SCRIPT,
   );

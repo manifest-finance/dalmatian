@@ -104,6 +104,22 @@ export function alertRetentionTests(open: () => AlertStore) {
     assert.equal((await last("A")).lastAlertAt, new Date(NOW - 5 * DAY).toISOString(), "a later write was lost");
   });
 
+  it("deletes every alert and last date of the team, those past 90 days too, and no other team's", async () => {
+    const other = `${team}-other`;
+    for (const t of [team, other]) {
+      await store.record(t, storedAlert("1", "A", NOW - DAY));
+      await store.record(t, storedAlert("old", "A", NOW - KEPT - 5 * DAY));
+      for (const m of ["A", "gone"]) await store.recordLastAlert(t, m, new Date(NOW - 200 * DAY).toISOString());
+    }
+    assert.equal(await store.deleteAll(team), 4);
+    assert.equal((await last("A")).lastAlertAt, null);
+    assert.equal((await last("gone")).lastAlertAt, null);
+    // At a time when it was still kept, the old alert is gone too, not only hidden.
+    assert.deepEqual(await ids({}, NOW - KEPT), []);
+    assert.equal(await store.deleteAll(team), 0);
+    assert.equal(await store.deleteAll(other), 4);
+  });
+
   it("forgets only the monitors named, only in that team, and is safe to repeat", async () => {
     const at = new Date(NOW - 100 * DAY).toISOString();
     for (const m of ["A", "B"]) await store.recordLastAlert(team, m, at);

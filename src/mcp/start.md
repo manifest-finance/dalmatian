@@ -36,15 +36,15 @@ The command needs no configuration, in your shell or the person's: it uses the h
 Dalmatian works here through a connector, which only the person can add.
 
 1. If you already have Dalmatian tools, call `get_guide` and follow it.
-2. Otherwise tell the person to open {{url}}/connect, which shows the steps for Claude. In another product they add a custom MCP connector with the address {{url}}/mcp, if the product and their plan allow one. If not, say that Dalmatian is not available in this chat; it works in Claude with the connector, or through an agent with a terminal.
-3. Ask them to send this same request again once the connector is on. You may need a new chat before the tools appear.
+2. Otherwise tell the person to open {{url}}/connect, which shows the steps for Claude. In another product they add a custom MCP connector named {{connector_name}} with the address {{url}}/mcp, if the product and their plan allow one. If not, say that Dalmatian is not available in this chat; it works in Claude with the connector, or through an agent with a terminal.
+3. Once they have added the connector and signed in, ask them to start a new chat and send this same request again. If the tools do not appear there, ask them to check that {{connector_name}} is on in that chat's list of connectors.
 
 ## Rules
 
 - Never delete or overwrite a `dalmatian-*` skill directory without asking, by any command.
 - Never ask for, read or repeat a webhook URL, token or invite code. The person types a webhook URL or invite code at the command's hidden prompt in their own terminal. On Track 2, a webhook URL goes into the page behind a `connect_channel` link.
 - Nothing goes live without the person's yes to a plan they have seen. Setting up is not that yes.
-- On Track 1, an account opened without sign-in holds 3 monitors; its monitors stop after 14 days and it is deleted after 30 unless the person claims it with `dalmatian claim`, or after 24 hours if it has no monitor by then. Say so when you open one. Until it is claimed it cannot watch function calls, use a `webhook` channel or buy a paid plan.
+- On Track 1, an account opened without sign-in holds 3 monitors; its monitors stop after 14 days and it is deleted after 30 unless the person claims it with `dalmatian claim`, or after 24 hours if it has no monitor by then. Say so when you open one. Until it is claimed it cannot watch function calls, use a `webhook` channel or buy a paid plan. A claim keeps its monitors, channels and alerts, and cancels the token it was opened with: from then on the command uses the person's sign-in.
 - Never say a contract is monitored, safe or fully covered because setup finished.
 
 ## Source code

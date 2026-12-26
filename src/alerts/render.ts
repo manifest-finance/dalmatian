@@ -241,6 +241,8 @@ export interface WebhookPayload {
   resolves?: string;
   /** A firing that occurred no later than a resolve already delivered: it belongs to no open burst. */
   late?: true;
+  /** A test alert a person sent during setup (POST /channels/{name}/test); no on-chain event happened. */
+  test?: true;
 }
 
 export function webhookPayload(e: AlertEnvelope, fold?: FoldRecord, opts: { late?: boolean } = {}): WebhookPayload {
@@ -268,5 +270,86 @@ export function webhookPayload(e: AlertEnvelope, fold?: FoldRecord, opts: { late
       : {}),
     ...(fold && resolved ? { resolves: fold.firstAlertId } : {}),
     ...(opts.late ? { late: true as const } : {}),
+  };
+}
+
+// Test alerts. A person sends one during setup to see that a channel works before any real event fires. The
+// message is fixed and marked as a test in its title and text: it names the channel (and the monitor, when the person
+// named one) and says that no on-chain event happened. It never mentions anyone, at any severity.
+
+/** One test send, as test-alert.ts builds it. */
+export interface TestAlert {
+  /** Random per send, so a receiver that dedupes on the id never drops a second test. */
+  id: string;
+  team: string;
+  channel: string;
+  /** The monitor the person named, if any. */
+  monitor?: string;
+  /** The monitor's network, or the deployment's first; only the webhook payload carries it. */
+  network: string;
+  /** ISO 8601 UTC. */
+  at: string;
+}
+
+/** The webhook payload's tx_hash on a test alert: there is no transaction. */
+export const TEST_TX_HASH = `0x${"0".repeat(64)}`;
+
+const testTitle = (t: TestAlert) => `Test alert · ${t.monitor ?? t.channel}`;
+
+/** The test alert's text, the same for every channel type. */
+export function testAlertSummary(t: TestAlert): string {
+  if (t.monitor === undefined) {
+    return `This is a test alert from Dalmatian for channel ${t.channel}. No on-chain event happened. If you can read this, alerts sent to the channel reach it.`;
+  }
+  return `This is a test alert from Dalmatian for monitor ${t.monitor} on channel ${t.channel}. No on-chain event happened. If you can read this, the monitor's alerts reach this channel.`;
+}
+
+export function discordTestAlert(t: TestAlert): DiscordMessage {
+  return {
+    content: "",
+    embeds: [
+      {
+        title: cut(testTitle(t), 256),
+        description: cut(discordEscape(testAlertSummary(t)), 4096),
+        color: COLOR.INFO,
+        fields: [
+          { name: "Channel", value: cut(discordEscape(t.channel), 1024), inline: true },
+          ...(t.monitor !== undefined
+            ? [{ name: "Monitor", value: cut(discordEscape(t.monitor), 1024), inline: true }]
+            : []),
+        ],
+        footer: { text: "Dalmatian" },
+        timestamp: t.at,
+      },
+    ],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+export function slackTestAlert(t: TestAlert): SlackMessage {
+  const head = testTitle(t);
+  const text = testAlertSummary(t);
+  return slackMessage(`${head} ${text}`, [{ type: "section", text: plain(`${head}\n${text}`) }]);
+}
+
+/**
+ * The usual payload with `test: true`, so a consumer can tell it apart and drop it. `monitor` is the named monitor,
+ * or the channel when none was named; the severity is INFO and `tx_hash` is all zeros.
+ */
+export function webhookTestPayload(t: TestAlert): WebhookPayload {
+  return {
+    type: "dalmatian.alert",
+    version: 1,
+    event: "alert",
+    id: t.id,
+    team: t.team,
+    monitor: t.monitor ?? t.channel,
+    severity: "INFO",
+    network: t.network,
+    tx_hash: TEST_TX_HASH,
+    occurred_at: t.at,
+    summary: testAlertSummary(t),
+    fields: [],
+    test: true,
   };
 }

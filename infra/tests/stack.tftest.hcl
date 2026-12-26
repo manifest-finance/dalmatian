@@ -1400,8 +1400,8 @@ run "billing_sweeper_runs_hourly_and_alarms" {
   }
 }
 
-# The unclaimed-team sweeper (signup.tf) reaches the teams table only, hourly, with no retries.
-run "signup_sweeper_reaches_only_the_teams_table_and_runs_hourly" {
+# The unclaimed-team sweeper (signup.tf) reaches the teams table and unclaimed teams' alerts, hourly, with no retries.
+run "signup_sweeper_reaches_only_what_it_deletes_and_runs_hourly" {
   command = plan
 
   override_resource {
@@ -1409,10 +1409,15 @@ run "signup_sweeper_reaches_only_the_teams_table_and_runs_hourly" {
     values = { arn = "arn:aws:dynamodb:us-east-2:111111111111:table/lookout-staging-teams" }
   }
 
+  override_resource {
+    target = aws_dynamodb_table.alerts
+    values = { arn = "arn:aws:dynamodb:us-east-2:111111111111:table/lookout-staging-alerts" }
+  }
+
   assert {
     condition = (
-      length(data.aws_iam_policy_document.signup_sweeper.statement) == 1 &&
-      alltrue([
+      length(data.aws_iam_policy_document.signup_sweeper.statement) == 2 &&
+      anytrue([
         for st in data.aws_iam_policy_document.signup_sweeper.statement :
         toset(st.resources) == toset([aws_dynamodb_table.teams.arn]) &&
         toset(st.actions) == toset([
@@ -1422,7 +1427,30 @@ run "signup_sweeper_reaches_only_the_teams_table_and_runs_hourly" {
         ])
       ])
     )
-    error_message = "the sweeper's role has exactly the DynamoDB actions its calls need (listed in signup.tf), on the teams table only"
+    error_message = "the sweeper's role has exactly the DynamoDB actions its calls need on the teams table (listed in signup.tf)"
+  }
+
+  assert {
+    condition = anytrue([
+      for st in data.aws_iam_policy_document.signup_sweeper.statement :
+      toset(st.resources) == toset([aws_dynamodb_table.alerts.arn]) &&
+      toset(st.actions) == toset(["dynamodb:Query", "dynamodb:BatchWriteItem"]) &&
+      length(st.condition) == 2 &&
+      anytrue([
+        for c in st.condition :
+        c.test == "ForAllValues:StringLike" && c.variable == "dynamodb:LeadingKeys" && toset(c.values) == toset(["a-????????????????????????????????", "last#a-????????????????????????????????"])
+      ]) &&
+      anytrue([
+        for c in st.condition :
+        c.test == "Null" && c.variable == "dynamodb:LeadingKeys" && toset(c.values) == toset(["false"])
+      ])
+    ])
+    error_message = "the sweeper may read and delete alerts and last-alert dates of slugs of a- and 32 characters only, and only naming them"
+  }
+
+  assert {
+    condition     = nonsensitive(module.signup_sweeper.environment["LOOKOUT_ALERTS_TABLE"]) == "lookout-staging-alerts"
+    error_message = "the sweeper refuses to start without the alerts table's name"
   }
 
   assert {

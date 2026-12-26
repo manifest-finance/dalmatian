@@ -210,16 +210,28 @@ describe("MCP tools", () => {
       ...extra,
     });
 
+    const compiledAt = "2026-12-21T20:00:00.000Z";
+    const compiled = () =>
+      s.stores.compileStatus.replace(
+        "ethereum_mainnet",
+        new Map([["acme", { version: "v1", revision: s.team("acme").revision, errors: [], compiledAt }]]),
+      );
+
     it("shows details at once for a person with one team, and only the list for a person with several", async () => {
+      await compiled();
       const one = (await s.callTool("get_status")).data;
       assert.equal(one.team, "acme");
       assert.deepEqual(one.channels, [{ name: "security", type: "discord" }]);
       assert.deepEqual(
-        one.monitors.map((m: { name: string; state: string }) => [m.name, m.state]),
+        one.monitors.map((m: { name: string; state: string; compiled_at: string | null }) => [
+          m.name,
+          m.state,
+          m.compiled_at,
+        ]),
         [
-          ["A", "active"],
-          ["B", "active"],
-          ["C", "active"],
+          ["A", "active", compiledAt],
+          ["B", "active", compiledAt],
+          ["C", "active", compiledAt],
         ],
       );
       assert.equal(one.monitors_omitted, undefined);
@@ -232,7 +244,10 @@ describe("MCP tools", () => {
 
     it("returns one monitor's definition, state and alerts, and not_found for an unknown name", async () => {
       await s.seedAlerts("acme", [alert(1), alert(2, { monitor: "B" })]);
-      const r = (await s.callTool("get_status", { team: "acme", monitor: "B" })).data;
+      let r = (await s.callTool("get_status", { team: "acme", monitor: "B" })).data;
+      assert.deepEqual([r.monitor.state, r.monitor.reason], ["pending", "revision 1 is not compiled yet"]);
+      await compiled();
+      r = (await s.callTool("get_status", { team: "acme", monitor: "B" })).data;
       assert.deepEqual(r.definition, M("B"));
       assert.equal(r.monitor.state, "active");
       assert.deepEqual(

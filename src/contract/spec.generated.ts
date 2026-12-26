@@ -128,6 +128,86 @@ export const spec: any = {
             }
           }
         }
+      },
+      "delete": {
+        "operationId": "deleteMe",
+        "summary": "Close the caller's account",
+        "description": "Closes the caller's Dalmatian account. A person's bearer only. Every check runs before anything is written. The caller's personal team, and every shared team they are the only member of, is deleted as DELETE /v1/teams/{team} deletes a team, with its alert history and feedback; the caller's feedback in other teams is deleted; the caller leaves every other team; and the sign-in identity is deleted last. Every subscription on a deleted team that Stripe has not already ended, an unpaid or paused one included, is canceled at once, with no refund, and only when cancel_subscription is true. Safe to send again after a failure partway through.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountDelete"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Account deleted"
+          },
+          "400": {
+            "description": "confirm is missing or is not the caller's personal team slug (confirmation_required)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The caller is the last owner of a shared team that has other members (last_owner, details.teams); a team that would be deleted still has monitors or an upgrade in progress (team_not_empty, details.teams); or one has a subscription Stripe has not ended and cancel_subscription is not true (subscription_active, details.teams)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, or the caller is a team token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A step failed partway through (internal); the person can still sign in, and the same request finishes the deletion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The deployment cannot delete sign-in identities or reach Stripe (internal); nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/plans": {
@@ -299,7 +379,7 @@ export const spec: any = {
       "post": {
         "operationId": "claimTeam",
         "summary": "Claim an unclaimed account",
-        "description": "Claims an unclaimed team for the caller, a person. The team becomes theirs on the personal plan. The team token in the body stays valid after the claim; the owner can revoke it like any token. Every refusal other than the created-teams limit (unknown team, wrong or revoked token, a token of another team, an already claimed or expired team) is the same 404 not_found.",
+        "description": "Claims an unclaimed team for the caller, a person. The team becomes theirs on the personal plan, with its monitors, channels and alerts as they were. The claim cancels every token the team had while it was unclaimed, the one in the body included: the next request with it answers 401. Go on with the person's access token; for an agent or a CI job that runs without them, the owner issues a new team token. A refused claim cancels nothing. Every refusal other than the created-teams limit (unknown team, wrong or revoked token, a token of another team, an already claimed or expired team) is the same 404 not_found. That includes a claim repeated after its answer was lost: GET /v1/me as the person then lists the team.",
         "requestBody": {
           "required": true,
           "content": {
@@ -322,7 +402,7 @@ export const spec: any = {
         },
         "responses": {
           "200": {
-            "description": "Team claimed",
+            "description": "Team claimed; signup_token says that the old token is cancelled and what to use instead",
             "content": {
               "application/json": {
                 "schema": {
@@ -459,7 +539,17 @@ export const spec: any = {
       "delete": {
         "operationId": "deleteTeam",
         "summary": "Delete a team",
-        "description": "Deletes the team, its members, invites, channels and tokens. Refused while the team has any monitor, a live subscription or an upgrade in progress: prune the monitors, cancel through the billing portal, or let the upgrade finish first. The slug is not reused. A personal team cannot be deleted. Owners only, with a person's bearer.",
+        "description": "Deletes the team, its members, invites, channels and tokens, and its alert history. Refused while the team has any monitor or an upgrade in progress (team_not_empty): prune the monitors, or let the upgrade finish first. Then refused while Stripe holds a subscription of the team that has not ended, an unpaid or paused one included (subscription_active): cancel it in the billing portal and delete the team once it has ended, or send cancel_subscription true to cancel it at once, with no refund. A refused delete cancels none of these. It can still have run a cancel that was already owed before the request, of an unpaid or paused subscription that a newer one had replaced; that cancel is not undone. The slug is not reused. A personal team cannot be deleted. Owners only, with a person's bearer. Safe to send again after a failure partway through.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TeamDelete"
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Team deleted"
@@ -495,7 +585,7 @@ export const spec: any = {
             }
           },
           "409": {
-            "description": "The team still has monitors, a live subscription or an upgrade in progress (team_not_empty)",
+            "description": "The team still has monitors or an upgrade in progress (team_not_empty), or, when it has neither, a subscription Stripe has not ended and cancel_subscription is not true (subscription_active, details.teams). Before cancel_subscription existed, a live subscription answered team_not_empty",
             "content": {
               "application/json": {
                 "schema": {
@@ -505,7 +595,27 @@ export const spec: any = {
             }
           },
           "422": {
-            "description": "The team is the caller's personal team (slug u-…), or the caller is a team token",
+            "description": "Malformed body, the team is the caller's personal team (slug u-…), or the caller is a team token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A step failed partway through (internal), for example the cancel in Stripe, a queued Stripe action of the team (pendingActions) or deleting its alert history; the same request finishes the deletion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stripe is not configured, or could not say which subscriptions of the team have not ended (internal). The team was not deleted, and nothing was canceled unless it was already owed before the request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1179,6 +1289,92 @@ export const spec: any = {
           },
           "422": {
             "description": "A monitor still references the channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/teams/{team}/channels/{name}/test": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/team"
+        },
+        {
+          "$ref": "#/components/parameters/name"
+        },
+        {
+          "$ref": "#/components/parameters/dalmatianClient"
+        },
+        {
+          "$ref": "#/components/parameters/dalmatianCommand"
+        },
+        {
+          "$ref": "#/components/parameters/dalmatianSkill"
+        }
+      ],
+      "post": {
+        "operationId": "testChannel",
+        "summary": "Send a test alert to a channel",
+        "description": "Sends one test alert to the channel, so a person can see alerts arrive before a real event fires. The message is marked as a test: its title starts with \"Test alert\", it says no on-chain event happened, and a webhook payload carries test: true. It writes no alert history and is not queued for retry; only a short 429 from the destination gets one inline retry within the same request. Any member may send one, team tokens included; a team may send at most 5 a minute over all its channels. The body is optional; naming a monitor puts it in the message. What the channel's destination answered comes back with a 200.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelTest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Sent, or refused by the destination (delivered false, with the reason)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelTestResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team, channel or monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, or the monitor does not alert this channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The team has sent 5 test alerts this minute (rate_limited); Retry-After says when to try again",
             "content": {
               "application/json": {
                 "schema": {
@@ -2616,6 +2812,30 @@ export const spec: any = {
           }
         }
       },
+      "TeamDelete": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cancel_subscription": {
+            "type": "boolean",
+            "description": "true cancels every subscription of the team that Stripe has not ended, at once, with no refund; the rest of the paid period is lost"
+          }
+        }
+      },
+      "AccountDelete": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "The caller's personal team slug (u-...), as GET /v1/me lists it, typed by the person"
+          },
+          "cancel_subscription": {
+            "type": "boolean",
+            "description": "true cancels every live subscription on a team being deleted at once, with no refund; the rest of the paid period is lost"
+          }
+        }
+      },
       "UpgradeRequest": {
         "type": "object",
         "required": [
@@ -2925,6 +3145,54 @@ export const spec: any = {
           "created_at": {
             "type": "string",
             "description": "ISO 8601 UTC"
+          }
+        }
+      },
+      "ChannelTest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "monitor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "A monitor that alerts this channel, named in the message"
+          }
+        }
+      },
+      "ChannelTestResult": {
+        "type": "object",
+        "required": [
+          "delivered"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "delivered": {
+            "type": "boolean",
+            "description": "The channel's destination accepted the test alert"
+          },
+          "error": {
+            "type": "string",
+            "description": "When delivered is false: why, as the destination answered, such as \"discord POST 404 code 10015\" (the webhook was deleted), \"slack 404 no_service\", \"webhook 429\" or \"webhook request failed (TimeoutError)\". Never the channel's URL."
+          }
+        },
+        "if": {
+          "properties": {
+            "delivered": {
+              "const": false
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "error"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "error"
+            ]
           }
         }
       },
@@ -3340,11 +3608,18 @@ export const spec: any = {
                   "enum": [
                     "active",
                     "paused",
+                    "pending",
                     "not_running"
                   ]
                 },
                 "reason": {
                   "type": "string"
+                },
+                "compiled_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "last_alert_at": {
                   "type": [
@@ -3443,7 +3718,10 @@ export const spec: any = {
                   "upgrade_in_progress",
                   "forbidden",
                   "team_not_empty",
-                  "rate_limited"
+                  "rate_limited",
+                  "confirmation_required",
+                  "last_owner",
+                  "subscription_active"
                 ]
               },
               "message": {
@@ -3451,7 +3729,7 @@ export const spec: any = {
               },
               "details": {
                 "type": "object",
-                "description": "Depends on the code. quota_exceeded carries limit, and after for monitors, unsupported_network carries network, upgrade_in_progress carries upgrade_id and state when an attempt is named, rate_limited carries reason.",
+                "description": "Depends on the code. quota_exceeded carries limit, and after for monitors, unsupported_network carries network, upgrade_in_progress carries upgrade_id and state when an attempt is named, rate_limited from sign-up carries reason, and rate_limited from a channel test alert carries no details.",
                 "properties": {
                   "errors": {
                     "description": "validation_failed, one entry per problem; monitor is the name, or its position as \"#0\" when it has none.",
@@ -3502,6 +3780,13 @@ export const spec: any = {
                       "ip",
                       "cap"
                     ]
+                  },
+                  "teams": {
+                    "description": "last_owner, team_not_empty and subscription_active from DELETE /v1/me, and subscription_active from DELETE /v1/teams/{team}, the slugs of the teams that refuse it",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 }
               }
@@ -3643,6 +3928,25 @@ export const spec: any = {
           "delete_at": {
             "type": "string",
             "description": "ISO 8601 timestamp. Present only on an unclaimed team; the team is deleted at this time"
+          },
+          "signup_token": {
+            "type": "object",
+            "required": [
+              "revoked",
+              "next"
+            ],
+            "additionalProperties": false,
+            "description": "Present only in the answer to a claim. What became of the token from sign-up",
+            "properties": {
+              "revoked": {
+                "const": true,
+                "description": "The claim cancelled the token; a request with it answers 401"
+              },
+              "next": {
+                "type": "string",
+                "description": "What to use instead, for the agent that sent the claim"
+              }
+            }
           }
         }
       },
@@ -3659,7 +3963,7 @@ export const spec: any = {
           },
           "token": {
             "type": "string",
-            "description": "The team token; no other call returns it"
+            "description": "The team token; no other call returns it. It works until the team is claimed or deleted, 90 days at most"
           }
         }
       },

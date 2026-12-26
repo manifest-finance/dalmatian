@@ -273,13 +273,20 @@ test("backtest reports matches from fixtures and says unsupported for a check", 
   assert.deepEqual(q.body.backtest.map((b: any) => b.name), ["D"]);     // unchanged A is not listed
 });
 
-test("status reflects enabled as active or paused", async () => {
+test("status reflects enabled as pending until compiled, then active, or paused", async () => {
   await seed([M("A"), M("B", { enabled: false })]);
-  const s = (await call("GET", "/v1/teams/acme/status", `${T}/status`)).body;
+  let s = (await call("GET", "/v1/teams/acme/status", `${T}/status`)).body;
   assert.equal(s.revision, 1);
   assert.deepEqual(s.monitors, [
-    { name: "A", enabled: true, state: "active", last_alert_at: null, alerts_24h: 0 },
-    { name: "B", enabled: false, state: "paused", last_alert_at: null, alerts_24h: 0 },
+    { name: "A", enabled: true, state: "pending", reason: "revision 1 is not compiled yet", compiled_at: null, last_alert_at: null, alerts_24h: 0 },
+    { name: "B", enabled: false, state: "paused", compiled_at: null, last_alert_at: null, alerts_24h: 0 },
+  ]);
+  const at = "2026-12-21T20:00:00.000Z";
+  await mock.stores.compileStatus.replace("ethereum_mainnet", new Map([["acme", { version: "v1", revision: 1, errors: [], compiledAt: at }]]));
+  s = (await call("GET", "/v1/teams/acme/status", `${T}/status`)).body;
+  assert.deepEqual(s.monitors, [
+    { name: "A", enabled: true, state: "active", compiled_at: at, last_alert_at: null, alerts_24h: 0 },
+    { name: "B", enabled: false, state: "paused", compiled_at: at, last_alert_at: null, alerts_24h: 0 },
   ]);
 });
 

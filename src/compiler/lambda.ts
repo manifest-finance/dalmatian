@@ -10,9 +10,11 @@
 // network fails, so SQS retries them and, after maxReceiveCount, parks them in the DLQ.
 //
 // Monitors the compiler leaves out (compile.ts, isolation rule) are logged with their reasons;
-// the rest are still published. After the publish, each team's errors are recorded (the compile
-// items in the teams table, store/dynamo.ts) so the team's `status` reports those monitors as
-// not running instead of active; a failed write fails the batch like a failed publish. The
+// the rest are still published. After the publish, each team's compile record (its errors, none
+// when clean, and when it compiled) is written (the compile items in the teams table,
+// store/dynamo.ts) so the team's `status` reports those monitors as not running instead of
+// active, and a revision with no record yet as pending; a failed write fails the batch like a
+// failed publish. The
 // control plane refuses a plan whose team has errors, and a newcomer whose function
 // declarations clash with another team's, so these are normally only engine-side facts the plan
 // could not know, or a cross-team conflict between monitors stored before apply kept its index of
@@ -36,7 +38,13 @@ import {
   DynamoRejectionStore,
   documentClient,
 } from "../store/dynamo.js";
-import type { CompileStatus, CompileStatusStore, EngineStatusStore } from "../store/types.js";
+import {
+  cappedStatus,
+  versionNumber,
+  type CompileStatus,
+  type CompileStatusStore,
+  type EngineStatusStore,
+} from "../store/types.js";
 import { compile } from "./compile.js";
 import { stopUnclaimed } from "./unclaimed.js";
 import { liveFunctions } from "./declarations.js";
@@ -82,25 +90,78 @@ export function toTeamRules(item: Record<string, unknown>): TeamRules {
 }
 
 /**
- * Each team's compile errors as the store records them, for teams the compiler left something of out. A team
- * with no readable slug or revision has no status to show them on, so it is only logged.
+ * The format of the compile statuses this compiler writes. 2: every compiled team gets a record with `compiledAt`,
+ * clean or not (1, unrecorded: only teams with errors). A scheduled run rewrites CURRENT's statuses when they were
+ * written in an older format, so `status` can tell a clean compile from none within a minute of a deploy.
+ */
+export const COMPILE_STATUS_FORMAT = 2;
+
+/**
+ * Each team's compile record as the store records them: every team the compile read, with its errors (none when
+ * the compiler left nothing out) and when it compiled. A team with no readable slug or revision has no status to
+ * show them on, so its errors are only logged.
  */
 export function compileStatuses(
   teams: readonly TeamRules[],
   errors: readonly CompileError[],
   version: string,
+  compiledAt: string,
 ): Map<string, CompileStatus> {
   const out = new Map<string, CompileStatus>();
   for (const t of teams) {
     if (typeof t.slug !== "string" || typeof t.revision !== "number") continue;
     const mine = errors.filter((e) => e.team === t.slug);
-    if (mine.length) {
-      out.set(t.slug, {
-        version,
-        revision: t.revision,
-        errors: mine.map((e) => ({ monitor: e.monitor, reason: e.reason })),
-      });
-    }
+    out.set(t.slug, {
+      version,
+      revision: t.revision,
+      errors: mine.map((e) => ({ monitor: e.monitor, reason: e.reason })),
+      compiledAt,
+    });
+  }
+  return out;
+}
+
+/** Whether version `a` is not after `b`; an unreadable version counts as after. */
+function notLater(a: string, b: string): boolean {
+  try {
+    return versionNumber(a) <= versionNumber(b);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether two records hold the same compile result: the same errors, left-out monitors and team-wide flag, as stored. */
+function sameResult(a: CompileStatus, b: CompileStatus): boolean {
+  const x = cappedStatus(a);
+  const y = cappedStatus(b);
+  return (
+    JSON.stringify(x.errors) === JSON.stringify(y.errors) &&
+    JSON.stringify(x.omitted ?? []) === JSON.stringify(y.omitted ?? []) &&
+    (x.teamWide === true) === (y.teamWide === true)
+  );
+}
+
+/**
+ * Each team's record as written: a team whose previous record on the network has the same revision and the same
+ * compile result keeps that record's `version` and `compiledAt`, so another team's apply does not show its monitors
+ * as pending while the engine still runs them in the older version. `compiledAt` then means when this revision first
+ * compiled with this result. A new revision, a changed result (an engine rejection, say), a previous record with no
+ * `compiledAt` (an older format) or one from a later version gets the new version and time.
+ */
+export function carryForwardStatuses(
+  next: ReadonlyMap<string, CompileStatus>,
+  previous: ReadonlyMap<string, CompileStatus | null>,
+): Map<string, CompileStatus> {
+  const out = new Map<string, CompileStatus>();
+  for (const [team, status] of next) {
+    const before = previous.get(team);
+    const keep =
+      before != null &&
+      before.compiledAt !== undefined &&
+      before.revision === status.revision &&
+      notLater(before.version, status.version) &&
+      sameResult(before, status);
+    out.set(team, keep ? { ...status, version: before.version, compiledAt: before.compiledAt } : status);
   }
   return out;
 }
@@ -137,8 +198,8 @@ export interface CompilerDeps {
   /** This network's reload directory, as both the compiler and the engine see it (the same EFS path). */
   snapshotDir: string;
   network: string;
-  /** Where each team's compile errors are recorded for its `status`. */
-  statuses: Pick<CompileStatusStore, "replace">;
+  /** Where each team's compile errors are recorded for its `status`; read first to carry unchanged records forward. */
+  statuses: Pick<CompileStatusStore, "get" | "replace">;
   /** The engine's relayed status, read for its rejections of the version CURRENT names. */
   engineStatus: Pick<EngineStatusStore, "get">;
   /** The engine rejections the compiler remembers (rejections.ts). */
@@ -257,6 +318,16 @@ export function createCompilerHandler(deps: CompilerDeps) {
           .map((t) => [t.slug, typeof t.revision === "number" ? t.revision : 0] as const),
       ),
     });
+    // The records to write for `version`, each unchanged team keeping its previous record's version and time.
+    const statusesFor = async (errors: readonly CompileError[], version: string, compiledAt: string) => {
+      const next = compileStatuses(teams, errors, version, compiledAt);
+      const previous = new Map(
+        await Promise.all(
+          [...next.keys()].map(async (team) => [team, await deps.statuses.get(team, deps.network)] as const),
+        ),
+      );
+      return carryForwardStatuses(next, previous);
+    };
     const asCompileInput = (rs: readonly EngineRejection[]) =>
       rs.map((r) => ({ team: r.team, monitor: r.monitor, reason: rejectionReason(r) }));
 
@@ -308,17 +379,26 @@ export function createCompilerHandler(deps: CompilerDeps) {
     const errors = [...result.errors, ...stopped.errors];
     recordUsage(gauge, deps.network, teams, snapshot.monitors.length, result.errors);
 
+    const compiledAt = new Date(now()).toISOString();
     if (trigger === "schedule" && !changed && sameMonitors(snapshot.monitors, current)) {
-      if (previousVersion === null || state.statusVersion === previousVersion) {
+      if (
+        previousVersion === null ||
+        (state.statusVersion === previousVersion && state.statusFormat === COMPILE_STATUS_FORMAT)
+      ) {
         return { published: false, why: evidence.usable ? "nothing attributable" : evidence.why } as CheckResult;
       }
-      // CURRENT is right but its compile statuses were never confirmed written: write them for CURRENT.
+      // CURRENT is right but its compile statuses were never confirmed written, or were written in an older format:
+      // write them for CURRENT.
       await deps.statuses.replace(
         deps.network,
-        compileStatuses(teams, errors, previousVersion),
+        await statusesFor(errors, previousVersion, compiledAt),
         fence(previousVersion),
       );
-      await deps.rejections.put(deps.network, { rejections: remembered, statusVersion: previousVersion }, state.rev);
+      await deps.rejections.put(
+        deps.network,
+        { rejections: remembered, statusVersion: previousVersion, statusFormat: COMPILE_STATUS_FORMAT },
+        state.rev,
+      );
       log.info("compile statuses repaired", { network: deps.network, version: previousVersion });
       return { published: false, why: "statuses repaired" } as CheckResult;
     }
@@ -330,7 +410,7 @@ export function createCompilerHandler(deps: CompilerDeps) {
     if (changed) {
       rev = await deps.rejections.put(
         deps.network,
-        { rejections: remembered, statusVersion: state.statusVersion },
+        { rejections: remembered, statusVersion: state.statusVersion, statusFormat: state.statusFormat },
         rev,
       );
       log.info("engine rejections updated", {
@@ -353,10 +433,14 @@ export function createCompilerHandler(deps: CompilerDeps) {
     // Fenced by version: a slower run that published an older version cannot overwrite these afterwards.
     await deps.statuses.replace(
       deps.network,
-      compileStatuses(teams, errors, snapshot.version),
+      await statusesFor(errors, snapshot.version, compiledAt),
       fence(snapshot.version),
     );
-    await deps.rejections.put(deps.network, { rejections: remembered, statusVersion: snapshot.version }, rev);
+    await deps.rejections.put(
+      deps.network,
+      { rejections: remembered, statusVersion: snapshot.version, statusFormat: COMPILE_STATUS_FORMAT },
+      rev,
+    );
     log.info("snapshot published", {
       network: deps.network,
       trigger,

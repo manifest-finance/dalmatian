@@ -13,6 +13,7 @@ import { ApiError, errorBody } from "../errors.js";
 import { apiFor, withTool } from "./api.js";
 import type { FrontDeps } from "./front.js";
 import { guideText } from "./guide.js";
+import { CONNECTOR_NAME } from "./name.js";
 import { applyPlanned, connectChannel, cut, getStatus, planChange, sendFeedback, type ToolCtx } from "./tools.js";
 
 // Bounded: the store fails on a longer key, which would read as a failure of Dalmatian.
@@ -213,7 +214,7 @@ export function createMcpServer({
     (ctx) => {
       const identity = ctx.authInfo!.extra!.identity as Identity;
       const server = new McpServer(
-        { name: "dalmatian", title: "Dalmatian", version: "0.1.0" },
+        { name: "dalmatian", title: CONNECTOR_NAME, version: "0.1.0" },
         { capabilities: { tools: { listChanged: false } }, maxToolInputElements: MAX_INPUT_ELEMENTS },
       );
       register(server, { api: apiFor(appAs, identity), identity, stores, publicUrl: config.publicUrl, now });

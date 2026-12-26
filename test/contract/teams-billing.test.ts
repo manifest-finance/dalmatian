@@ -101,6 +101,7 @@ describe("team management and billing", () => {
       calls += 1;
       // A subscription takes ownership just after the route read billing.
       if (calls === 1) {
+        stripe.addSubscription({ id: "sub_1", status: "active", team: slug });
         teams.billing.set(slug, {
           ...(await srv.stores.billing.get(slug)),
           ownerSubscriptionId: "sub_1",
@@ -112,7 +113,7 @@ describe("team management and billing", () => {
     };
     const r = await del("harbor");
     assert.equal(r.status, 409);
-    assert.match(r.body.error.message, /live subscription/);
+    assert.equal(r.body.error.code, "subscription_active");
     assert.equal(calls, 1);
   });
 

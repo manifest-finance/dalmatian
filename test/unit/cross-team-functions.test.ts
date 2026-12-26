@@ -473,7 +473,8 @@ describe("function declarations shared across teams", () => {
         new Map([["acme", { version: "v1", revision: 1, errors: [{ monitor: "Sweeps", reason: "x" }] }]]),
       );
       mock.seedMonitors("acme", [fn("Sweeps", [SWEEP])]);
-      assert.equal((await status()).body.monitors[0].state, "active");
+      const [m] = (await status()).body.monitors;
+      assert.deepEqual([m.state, m.reason], ["pending", "revision 2 is not compiled yet"]);
     });
 
     it("shows the newcomer, not the incumbent, as not running after a raced conflict reaches the compiler", async () => {
@@ -503,7 +504,7 @@ describe("function declarations shared across teams", () => {
         mock.seedMonitors("acme", [fn("Sweeps2", [SWEEP_RENAMED]), fn("Fine", ["function pause()"])]);
         await run();
 
-        assert.equal(await mock.stores.compileStatus.get("globex", NET), null);
+        assert.deepEqual((await mock.stores.compileStatus.get("globex", NET))?.errors, []);
         const r = await status();
         assert.deepEqual(
           r.body.monitors.map((m: any) => [m.name, m.state]),

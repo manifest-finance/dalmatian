@@ -68,11 +68,83 @@ describe("channel page", () => {
     assert.match(r.headers.get("content-type")!, /^text\/html; charset=utf-8/);
   });
 
+  it("opens Claude's own form with the name and this address filled in, in a new tab", async () => {
+    const { html } = await new Browser(s).request("/connect");
+    // The parameters of Claude's install link for a connector outside its directory.
+    const prefilled = (path: string) => {
+      const tag = html.match(/<a [^>]*>/g)!.find((a) => a.includes(`href="https://claude.ai${path}?`));
+      assert.ok(tag, path);
+      assert.match(tag, /target="_blank"/);
+      const raw = `connectorName=Dalmatian%20MCP&amp;connectorUrl=${encodeURIComponent(`${MCP_CONFIG.publicUrl}/mcp`)}"`;
+      assert.ok(tag.includes(raw), tag);
+      const url = new URL(/href="([^"]*)"/.exec(tag)![1].replaceAll("&amp;", "&"));
+      assert.deepEqual(Object.fromEntries(url.searchParams), {
+        modal: "add-custom-connector",
+        connectorName: "Dalmatian MCP",
+        connectorUrl: `${MCP_CONFIG.publicUrl}/mcp`,
+      });
+    };
+    prefilled("/customize/connectors");
+    prefilled("/admin-settings/connectors");
+  });
+
+  it("names the connector, and has the person check that it is on rather than turn it on", async () => {
+    const { html } = await new Browser(s).request("/connect");
+    const steps = html.match(/<li>.*?<\/li>/g)!;
+    // Without the link's values Claude fills the name in after Continue, so the check comes between it and Add.
+    assert.match(steps[1], /<b>Continue<\/b>.*name is <b>Dalmatian MCP<\/b>.*<b>Add<\/b>/);
+    const last = steps.at(-1)!;
+    assert.match(
+      last,
+      /new chat.*already be on.*<b>\+<\/b>, then <b>Plugins<\/b> if you see it, then <b>Connectors<\/b>/,
+    );
+    assert.doesNotMatch(last, /turn/i);
+  });
+
+  it("sends a member of a Team or Enterprise plan to their own connectors before the steps", async () => {
+    const { html } = await new Browser(s).request("/connect");
+    const before = html.slice(0, html.indexOf("<ol>"));
+    assert.ok(before.includes("On a Claude Team or Enterprise plan"));
+    assert.ok(before.includes(`href="https://claude.ai/customize/connectors/yours"`));
+    assert.match(before, /start at step 3/);
+    assert.match(html.match(/<li>.*?<\/li>/g)![2], /<b>Connect<\/b> and sign in/);
+  });
+
+  it("opens every link to another site in a new tab that cannot reach this page, and no link of its own", async () => {
+    const path = await link();
+    const b = new Browser(s);
+    await b.signIn(path);
+    s.workos.user = null;
+    const failed = await new Browser(s).signIn(path);
+    s.workos.user = USERS.solo.id;
+    const other = new Browser(s);
+    const pages = {
+      guide: await b.request("/connect"),
+      form: await b.request(path),
+      expired: await b.request("/connect/unknown"),
+      "wrong account": await other.signIn(path),
+      "failed sign-in": failed,
+    };
+    for (const [name, { html }] of Object.entries(pages)) {
+      const links = html.match(/<a [^>]*>/g)!;
+      assert.ok(links.length >= 2, name);
+      for (const a of links) {
+        const newTab = a.includes(' target="_blank" rel="noopener"');
+        assert.equal(newTab, a.includes('href="https://'), `${name}: ${a}`);
+      }
+    }
+    assert.ok(pages["wrong account"].html.includes("Use another account"));
+    assert.ok(failed.html.includes("Try again"));
+  });
+
   it("links the engine's and the API's source on every page, errors included", async () => {
     for (const path of ["/connect", "/connect/callback", "/connect/unknown"]) {
       const { html } = await new Browser(s).request(path);
-      assert.ok(html.includes(`<a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0)`), path);
-      assert.ok(html.includes(`<a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)`), path);
+      assert.ok(html.includes(`<a href="${ENGINE_SOURCE}" target="_blank" rel="noopener">engine</a> (AGPL-3.0)`), path);
+      assert.ok(
+        html.includes(`<a href="${API_SOURCE}" target="_blank" rel="noopener">API</a> (PolyForm Shield 1.0.0)`),
+        path,
+      );
     }
   });
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { CONNECTOR_NAME } from "../../src/mcp/name.js";
 import { API_SOURCE, ENGINE_SOURCE } from "../../src/mcp/source.js";
 import { MCP_CONFIG, startMcpServer, type McpTestServer } from "../support/mcp.js";
 
@@ -25,6 +26,14 @@ describe("start page", () => {
     assert.ok(!text.includes("LOOKOUT_"), "the page names a variable the dalmatian command does not read");
     assert.ok(text.includes(`${MCP_CONFIG.publicUrl}/connect`));
     assert.ok(text.includes(`${MCP_CONFIG.publicUrl}/mcp`));
+  });
+
+  it("has a person without a shell check that the connector is on, under the name /connect gives it", async () => {
+    const text = await (await fetch(`${s.url}/start.md`)).text();
+    const track2 = text.slice(text.indexOf("## Track 2"), text.indexOf("## Rules"));
+    assert.ok(track2.includes(`custom MCP connector named ${CONNECTOR_NAME} with the address`));
+    assert.match(track2, /start a new chat /);
+    assert.ok(track2.includes(`check that ${CONNECTOR_NAME} is on`));
   });
 
   it("asks for no configuration and no repository access, which the public command does not need", async () => {
@@ -117,6 +126,14 @@ describe("start page", () => {
     const res = await fetch(`${s.url}/get-started.md`, { redirect: "manual" });
     assert.equal(res.status, 301);
     assert.equal(res.headers.get("location"), `${MCP_CONFIG.publicUrl}/start.md`);
+  });
+
+  it("sends /auth.md to the website's guide to accounts and tokens", async () => {
+    const res = await fetch(`${s.url}/auth.md`, { redirect: "manual" });
+    assert.equal(res.status, 301);
+    assert.equal(res.headers.get("location"), "https://usedalmatian.com/auth.md");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(await res.text(), "");
   });
 
   it("logs the request by its route", async () => {

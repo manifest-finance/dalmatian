@@ -112,8 +112,33 @@ const inviteAcceptSchema = {
   additionalProperties: false,
   properties: { code: { type: "string", minLength: 1, maxLength: 256 } },
 };
+const teamDeleteSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: { cancel_subscription: { type: "boolean" } },
+};
+// DELETE /v1/me. confirm is optional here so that a missing one is refused as confirmation_required.
+const accountDeleteSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    confirm: { type: "string", maxLength: 256 },
+    cancel_subscription: { type: "boolean" },
+  },
+};
+
+// POST /channels/{name}/test: optional, and then only the monitor the message names. The name is looked up
+// among the team's monitors, so the bound only keeps an absurd value out of the message.
+const channelTestSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: { monitor: { type: "string", minLength: 1, maxLength: 256 } },
+};
 
 const compiled = {
+  teamDelete: ajv.compile(teamDeleteSchema),
+  channelTest: ajv.compile(channelTestSchema),
+  accountDelete: ajv.compile(accountDeleteSchema),
   teamCreate: ajv.compile(teamCreateSchema),
   teamUpdate: ajv.compile(teamUpdateSchema),
   memberUpdate: ajv.compile(memberUpdateSchema),
@@ -157,6 +182,12 @@ export interface TokenBody {
 export const parsePlanBody = (body: unknown) => check<PlanBody>(compiled.plan, body);
 export const parseTeamCreateBody = (body: unknown) => check<{ name: string; slug?: string }>(compiled.teamCreate, body);
 export const parseTeamUpdateBody = (body: unknown) => check<{ name: string }>(compiled.teamUpdate, body);
+/** DELETE /v1/teams/{team}. The body is optional: none reads as an empty one, which cancels nothing. */
+export const parseTeamDeleteBody = (body: unknown) =>
+  check<{ cancel_subscription?: boolean }>(compiled.teamDelete, body ?? {});
+/** DELETE /v1/me. No body reads as an empty one, so a missing confirm is refused as confirmation_required. */
+export const parseAccountDeleteBody = (body: unknown) =>
+  check<{ confirm?: string; cancel_subscription?: boolean }>(compiled.accountDelete, body ?? {});
 export const parseMemberUpdateBody = (body: unknown) => check<{ role: Role }>(compiled.memberUpdate, body);
 export const parseInviteCreateBody = (body: unknown) =>
   check<{ role?: Role; label?: string }>(compiled.inviteCreate, body);
@@ -164,6 +195,9 @@ export const parseInviteAcceptBody = (body: unknown) => check<{ code: string }>(
 export const parseApplyBody = (body: unknown) => check<ApplyBody>(compiled.apply, body);
 export const parseClaimBody = (body: unknown) => check<{ token: string }>(compiled.claim, body);
 export const parseTokenBody = (body: unknown) => check<TokenBody>(compiled.token, body);
+/** POST /channels/{name}/test: no body is the same as {}. */
+export const parseChannelTestBody = (body: unknown): { monitor?: string } =>
+  body === undefined ? {} : check<{ monitor?: string }>(compiled.channelTest, body);
 /** POST /upgrade: the plan must be a paid plan in the catalogue. */
 export function parseUpgradeBody(body: unknown): PaidPlan {
   const { plan } = check<{ plan: string }>(compiled.upgrade, body);

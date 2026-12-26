@@ -228,7 +228,7 @@ async function changed(write: Promise<unknown>): Promise<boolean> {
 export async function seedLastAlerts(
   db: DynamoDBDocumentClient,
   table: string,
-  monitors: ChannelSource,
+  monitors: Pick<ChannelSource, "monitorChannels">,
   opts: Pace & { run: boolean },
 ): Promise<SeedCounts> {
   const step = pacer(opts);

@@ -120,19 +120,43 @@ export function unclaimedTeamStoreTests(stores: () => Stores) {
     ]);
     const t = await teams().getTeam(team.slug, ["user:p1"]);
     assert.deepEqual(t && [t.plan, t.limit, "claimBy" in t, "deleteAt" in t], ["personal", 10, false, false]);
-    assert.ok(await teams().getTeam(team.slug, [tokenPrincipal(token.id)]), "the sign-up token still reads it");
+    assert.equal((await tokens().getToken(token.id))?.revokedAt, now + 1, "the sign-up token is cancelled");
+    assert.equal(await teams().getTeam(team.slug, [tokenPrincipal(token.id)]), null);
+    assert.deepEqual(await teams().listTeams([tokenPrincipal(token.id)]), []);
+    assert.deepEqual(await tokens().listTokens(team.slug), []);
     assert.equal(await teams().createUnclaimedTeam(other.team, other.token, limits({ cap: 1 })), "created");
     const b = await stores().billing.get(team.slug);
     assert.deepEqual([b.basePlan, b.baseLimit, b.version], ["personal", 10, before + 1]);
   });
 
-  it("counts the sign-up token after a claim, revokes it, and frees the slot when the claimed team is deleted", async () => {
+  it("cancels every token the account had, and leaves monitors and channels as they were", async () => {
+    const { team, token: signupToken } = await signedUp();
+    // No route issues a second token before a claim; the store must cancel one all the same.
+    const second = token(team.slug, { name: "second" });
+    assert.equal(await tokens().issueToken(second, 50), "created");
+    const other = await signedUp();
+    assert.equal(await teams().addChannel(team.slug, { name: "ops", type: "discord" }, "ct"), "created");
+    assert.equal((await teams().applyMonitors(team.slug, 0, [{ ...A, channels: ["ops"] }])).ok, true);
+    const before = await teams().getTeam(team.slug, [tokenPrincipal(signupToken.id)]);
+    const p = person();
+    assert.equal(await teams().claimTeam(team.slug, signupToken.id, p, PERSONAL, 10, now), "claimed");
+    for (const id of [signupToken.id, second.id]) assert.equal((await tokens().getToken(id))?.revokedAt, now);
+    assert.equal((await tokens().getToken(other.token.id))?.revokedAt, null, "another account's token");
+    const after = await teams().getTeam(team.slug, [userPrincipal(p)]);
+    assert.deepEqual(
+      [after?.monitors, after?.channels, after?.revision],
+      [before?.monitors, before?.channels, before?.revision],
+    );
+    assert.equal(await teams().channelSecret(team.slug, "ops"), "ct");
+  });
+
+  it("does not count the sign-up token after a claim, and frees the slot when the claimed team is deleted", async () => {
     const { team, token: signupToken } = await signedUp();
     const p = person();
     assert.equal(await teams().claimTeam(team.slug, signupToken.id, p, PERSONAL, 1, now), "claimed");
-    assert.equal(await tokens().issueToken(token(team.slug, { name: "ci" }), 2), "created");
-    assert.equal(await tokens().issueToken(token(team.slug, { name: "ci2" }), 2), "limit");
-    assert.equal(await tokens().revokeToken(team.slug, signupToken.id, now), "revoked");
+    assert.equal(await tokens().issueToken(token(team.slug, { name: "ci" }), 1), "created");
+    assert.equal(await tokens().issueToken(token(team.slug, { name: "ci2" }), 1), "limit");
+    assert.equal(await tokens().revokeToken(team.slug, signupToken.id, now), "not_found", "already cancelled");
     assert.equal(await teams().createTeam(otherTeam(), userPrincipal(p), p, 1, now), "limit");
     const actor = { user: userPrincipal(p), principals: [userPrincipal(p)] };
     assert.equal(await teams().deleteTeam(team.slug, 0, await billingVersion(team.slug), actor), "deleted");
@@ -147,12 +171,13 @@ export function unclaimedTeamStoreTests(stores: () => Stores) {
         teams().claimTeam(team.slug, token.id, p, PERSONAL, 10, now),
         tokens().revokeToken(team.slug, token.id, now),
       ]);
-      assert.equal(revoked, "revoked");
+      assert.equal(revoked, claimed === "claimed" ? "not_found" : "revoked");
       assert.equal((await tokens().getToken(token.id))?.revokedAt, now);
+      assert.deepEqual(await tokens().listTokens(team.slug), []);
       const members = (await teams().members(team.slug)).map((m) => [m.principal, m.role]);
       const listed = (await teams().dueUnclaimed(team.deleteAt, 10)).map((t) => t.slug);
       if (claimed === "claimed") {
-        // The claim committed first; the revocation after it.
+        // The claim committed first and cancelled the token itself.
         assert.deepEqual(await planOf(team.slug), PERSONAL);
         assert.deepEqual(members, [[userPrincipal(p), "owner"]]);
         assert.equal(listed.includes(team.slug), false);
@@ -199,6 +224,7 @@ export function unclaimedTeamStoreTests(stores: () => Stores) {
     assert.equal(await teams().claimTeam(team.slug, token.id, "p1", PERSONAL, 10, team.deleteAt), "not_found");
     assert.deepEqual(await planOf(team.slug), { plan: "unclaimed", limit: 3 });
     assert.deepEqual(await teams().members(team.slug), []);
+    assert.equal((await tokens().getToken(token.id))?.revokedAt, null);
     assert.equal(await teams().claimTeam(team.slug, token.id, "p1", PERSONAL, 10, team.deleteAt - 1), "claimed");
   });
 
@@ -211,6 +237,7 @@ export function unclaimedTeamStoreTests(stores: () => Stores) {
     assert.deepEqual(t && [t.plan, t.limit, t.claimBy, t.deleteAt], ["unclaimed", 3, team.claimBy, team.deleteAt]);
     assert.deepEqual(await teams().members(team.slug), []);
     assert.equal(await billingVersion(team.slug), 0);
+    assert.equal((await tokens().getToken(token.id))?.revokedAt, null);
     assert.equal(await teams().claimTeam(team.slug, token.id, p, PERSONAL, 2, now), "claimed");
   });
 

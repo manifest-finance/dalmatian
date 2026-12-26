@@ -53,8 +53,14 @@ describe("billing return page", () => {
   it("links the engine's and the API's source in the footer", async () => {
     const body = String((await buildApp(loadConfig(base))(request("GET"))).body);
     const footer = /<footer>([\s\S]*?)<\/footer>/.exec(body)?.[1] ?? "";
-    assert.ok(footer.includes(`<a href="${ENGINE_SOURCE}">engine</a> (AGPL-3.0)`), footer);
-    assert.ok(footer.includes(`<a href="${API_SOURCE}">API</a> (PolyForm Shield 1.0.0)`), footer);
+    assert.ok(
+      footer.includes(`<a href="${ENGINE_SOURCE}" target="_blank" rel="noopener">engine</a> (AGPL-3.0)`),
+      footer,
+    );
+    assert.ok(
+      footer.includes(`<a href="${API_SOURCE}" target="_blank" rel="noopener">API</a> (PolyForm Shield 1.0.0)`),
+      footer,
+    );
   });
 
   it("shows Dalmatian's own mark in the header", async () => {

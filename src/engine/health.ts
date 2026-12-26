@@ -14,7 +14,7 @@
 // The one exception is not made here: the compiler tells a team why the engine refused its monitor, from an allowlist
 // of the engine's error forms, as that monitor's engine_rejected compile error (compiler/rejections.ts).
 import { engineName, nameKey } from "../compiler/names.js";
-import type { EngineStatusRecord } from "../store/types.js";
+import { versionNumber, type EngineStatusRecord } from "../store/types.js";
 import type { EngineStatusFile } from "./status-file.js";
 
 export const DEFAULT_ENGINE_STALE_SECONDS = 180;
@@ -153,6 +153,27 @@ export function engineMonitorProblem(
   const version = safeVersion(s.rules.active.version);
   return `the engine is not running this monitor: the rules ${version ? `version it runs (${version})` : "it runs"} do not include it, and the newest published rules version has failed to load since ${failing.first_failed_at}`;
 }
+
+/**
+ * Whether the engine, by its fresh status for the network, still runs rules older than `version` (the compiled
+ * snapshot version, v<N>). "boot" is older than every version. False when the network's status is not fresh or
+ * either version cannot be read: then nothing is claimed.
+ */
+export function engineBehind(network: string, version: string, live: ReadonlyMap<string, EngineStatusFile>): boolean {
+  const s = live.get(network);
+  if (!s) return false;
+  const want = versionOrder(version);
+  const have = s.rules.active.version === "boot" ? 0 : versionOrder(s.rules.active.version);
+  return want !== null && have !== null && have < want;
+}
+
+const versionOrder = (v: string): number | null => {
+  try {
+    return versionNumber(v);
+  } catch {
+    return null;
+  }
+};
 
 // The compiler names versions v<N> (compiler/compile.ts nextVersion); the engine reports "boot" until it loads one.
 const VERSION = /^(v[1-9][0-9]{0,9}|boot)$/;

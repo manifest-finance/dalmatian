@@ -70,6 +70,7 @@ describe("public reads", () => {
       assert.deepEqual(Object.keys(links), [
         "docs",
         "llms",
+        "auth",
         "openapi",
         "plans",
         "upgrade",
@@ -83,7 +84,7 @@ describe("public reads", () => {
       const own = Object.entries<{ url: string }>(links).filter(([name]) => name !== "source");
       for (const [name, { url }] of own) assert.ok(url.startsWith(`${URL_}/`) && !url.startsWith(`${URL_}//`), name);
       for (const [name, { url }] of own.filter(([n]) => !["upgrade", "signup", "mcp"].includes(n))) {
-        assert.equal((await send(a, "GET", url.slice(URL_.length))).status, 200, name);
+        assert.equal((await send(a, "GET", url.slice(URL_.length))).status, name === "auth" ? 301 : 200, name);
       }
     });
 
@@ -92,19 +93,18 @@ describe("public reads", () => {
       assert.deepEqual(Object.keys(links), ["openapi", "plans", "authorization", "source"]);
     });
 
-    it("lists every operation of the served OpenAPI document and nothing else, so not the webhook", async () => {
+    it("lists the operations of the served OpenAPI document in its order and nothing else, so not the webhook", async () => {
+      const methods = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
       for (const env of [hosted, base]) {
         const a = app(env);
         const { routes } = await read(a, "/");
         const { paths } = await read(a, "/openapi.json");
         const operations = Object.entries<any>(paths).flatMap(([path, item]) =>
-          ["get", "put", "post", "delete", "options", "head", "patch", "trace"]
-            .filter((method) => item[method])
+          Object.keys(item)
+            .filter((key) => methods.includes(key))
             .map((method) => ({ method: method.toUpperCase(), path, summary: item[method].summary })),
         );
-        const byName = (r: { method: string; path: string }) => `${r.path} ${r.method}`;
-        const sorted = (list: any[]) => [...list].sort((x, y) => (byName(x) < byName(y) ? -1 : 1));
-        assert.deepEqual(sorted(routes), sorted(operations));
+        assert.deepEqual(routes, operations);
         assert.ok(routes.length > 30, String(routes.length));
         assert.ok(routes.some((r: any) => r.method === "POST" && r.path === "/v1/signup"));
         assert.ok(!JSON.stringify(routes).includes("webhook"));
@@ -126,6 +126,16 @@ describe("public reads", () => {
       for (const op of ops) assert.match(op.operationId ?? "", /^[a-z][A-Za-z]+$/, op.summary ?? op.description);
       for (const op of ops) assert.ok(op.summary?.length > 5, op.operationId);
       assert.equal(new Set(ops.map((op) => op.operationId)).size, ops.length, "an operationId is used twice");
+    });
+
+    it("has no key without a value, which an unquoted comma in a YAML description leaves behind", () => {
+      const empty = (node: any, path: string): string[] =>
+        node === null
+          ? [path]
+          : typeof node === "object"
+            ? Object.entries(node).flatMap(([key, value]) => empty(value, `${path}/${key}`))
+            : [];
+      assert.deepEqual(empty(spec, ""), []);
     });
 
     it("names no internal route, account, host or repository", async () => {

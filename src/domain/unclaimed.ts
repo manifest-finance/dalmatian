@@ -18,6 +18,12 @@ export const UNCLAIMED_NO_FUNCTIONS =
 export const UNCLAIMED_CHANNEL_TYPES =
   "an unclaimed account can add only Discord and Slack channels; claim the account first: dalmatian claim";
 
+/** What the claim's answer tells the agent that sent it: the account's token is cancelled, and what to use instead. */
+export const claimedNext = (slug: string) =>
+  "The token from sign-up is cancelled: a request with it now answers 401, so delete your copy. " +
+  "Go on with the sign-in of the person who claimed the account. For an agent or a CI job that runs without them, " +
+  `the owner issues a new token: POST /v1/teams/${slug}/tokens.`;
+
 const HOUR_MS = 3_600_000;
 /** The per-address window, unless LOOKOUT_SIGNUP_WINDOW_SECONDS says otherwise: one UTC day. */
 export const DEFAULT_SIGNUP_WINDOW_MS = 24 * HOUR_MS;

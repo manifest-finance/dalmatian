@@ -2,6 +2,7 @@
 import { MemoryApplyQueue, SqsApplyQueue, type ApplyQueue } from "./apply-queue.js";
 import { appAs, createApp, type ApiRequest, type ApiResponse, type AppDeps, type OAuthMetadata } from "./app.js";
 import { JwtVerifier, type JwtVerifierOptions } from "./auth/jwt.js";
+import { WorkosHttpDirectory, type IdentityDirectory } from "./auth/workos-users.js";
 import { StaticTokenVerifier, type StaticToken } from "./auth/static.js";
 import { TeamTokenVerifier } from "./auth/team-token.js";
 import { ChainVerifier, type TokenVerifier } from "./auth/verifier.js";
@@ -66,6 +67,14 @@ export interface Config {
   mcp?: McpConfig;
   /** LOOKOUT_FEEDBACK_TOPIC_ARN: the SNS topic POST /feedback publishes each submission to. */
   feedbackTopicArn?: string;
+  /**
+   * The WorkOS API key DELETE /v1/me deletes the sign-in identity with: LOOKOUT_WORKOS_API_KEY, or the
+   * name of its SSM SecureString in LOOKOUT_WORKOS_API_KEY_PARAMETER, read for each deletion. Without one, DELETE /v1/me
+   * answers 503 before writing anything.
+   */
+  workosApiKey?: { value: string } | { parameter: string };
+  /** LOOKOUT_WORKOS_API_URL; WorkOS itself when absent. */
+  workosApiUrl?: string;
 }
 
 /**
@@ -211,6 +220,11 @@ export function loadConfig(env: Record<string, string | undefined>, opts: LoadOp
   if (feedbackTopicArn && !/^arn:aws[a-z-]*:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$/.test(feedbackTopicArn)) {
     throw new Error("LOOKOUT_FEEDBACK_TOPIC_ARN must be an SNS topic ARN");
   }
+  const workosApiKey = env.LOOKOUT_WORKOS_API_KEY
+    ? { value: env.LOOKOUT_WORKOS_API_KEY }
+    : env.LOOKOUT_WORKOS_API_KEY_PARAMETER
+      ? { parameter: env.LOOKOUT_WORKOS_API_KEY_PARAMETER }
+      : undefined;
   const secretKey = need("LOOKOUT_SECRET_KEY");
   if (missing.length) throw new Error(`missing configuration: ${missing.join(", ")}`);
   if (Buffer.from(secretKey, "base64").length !== 32) throw new Error("LOOKOUT_SECRET_KEY must be base64 of 32 bytes");
@@ -255,6 +269,8 @@ export function loadConfig(env: Record<string, string | undefined>, opts: LoadOp
     ...(billingReturnUrl ? { billingReturnUrl } : {}),
     ...(checkoutPaused === "true" ? { checkoutPaused: true } : {}),
     ...(feedbackTopicArn ? { feedbackTopicArn } : {}),
+    ...(workosApiKey ? { workosApiKey } : {}),
+    ...(env.LOOKOUT_WORKOS_API_URL ? { workosApiUrl: env.LOOKOUT_WORKOS_API_URL.replace(/\/+$/, "") } : {}),
     ...(authkitDomain && workos
       ? {
           mcp: {
@@ -362,6 +378,17 @@ export function billingFor(config: Config, read: ParameterReader = ssmParameterR
   return { stripe, returnUrl: config.billingReturnUrl, checkoutPaused: config.checkoutPaused ?? false };
 }
 
+/**
+ * WorkOS for DELETE /v1/me, or null when no WorkOS API key is configured. The key is read for each call and never kept:
+ * deletions are rare, and a replaced key then needs no new containers.
+ */
+export function directoryFor(config: Config, read: ParameterReader = ssmParameterReader()): IdentityDirectory | null {
+  const key = config.workosApiKey;
+  if (!key) return null;
+  const apiKey = "value" in key ? async () => key.value : () => read(key.parameter);
+  return new WorkosHttpDirectory({ apiKey, baseUrl: config.workosApiUrl ?? WORKOS_API_URL });
+}
+
 /** The Stripe webhook for the configuration, or null when it names no webhook secret. */
 export function stripeWebhookFor(
   config: Config,
@@ -410,6 +437,7 @@ export function buildApp(
     billing: billingFor(config),
     stripeWebhook: stripeWebhookFor(config, stores),
     feedbackNotifier: config.feedbackTopicArn ? new SnsFeedbackNotifier(config.feedbackTopicArn) : null,
+    directory: directoryFor(config),
     logger: jsonLogger,
     // Usage metrics; none unless the deployment names a namespace.
     gauge: gaugeFromEnv(process.env),

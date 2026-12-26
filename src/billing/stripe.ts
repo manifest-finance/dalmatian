@@ -108,6 +108,8 @@ export interface StripeRefund {
 export interface StripeClient {
   /** Null when Stripe has no such subscription. */
   getSubscription(id: string): Promise<StripeSubscription | null>;
+  /** Every subscription of the Customer, whatever its status. Throws rather than answer from part of the list. */
+  listSubscriptions(customer: string): Promise<StripeSubscription[]>;
   /** DELETE /v1/subscriptions/{id}: cancels immediately, with no refund. */
   cancelSubscription(id: string): Promise<void>;
   /** The Checkout Session that created the subscription, or null when none did. */
@@ -342,6 +344,26 @@ export class StripeHttpClient implements StripeClient {
 
   getSubscription(id: string) {
     return this.find<StripeSubscription>(`/v1/subscriptions/${encodeURIComponent(id)}`);
+  }
+
+  async listSubscriptions(customer: string): Promise<StripeSubscription[]> {
+    const out: StripeSubscription[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const list = await this.call<{ data: StripeSubscription[]; has_more: boolean }>("GET", "/v1/subscriptions", {
+        customer,
+        // Without it Stripe leaves the canceled ones out; the caller decides which count as ended.
+        status: "all",
+        limit: 100,
+        starting_after: after,
+      });
+      out.push(...list.data);
+      if (!list.has_more) return out;
+      if (list.data.length === 0) break;
+      after = list.data[list.data.length - 1].id;
+    }
+    // A partial list could hide a subscription that still bills.
+    throw new StripeError(0, null, `stripe GET /v1/subscriptions: the list for ${customer} did not end`);
   }
 
   async cancelSubscription(id: string): Promise<void> {

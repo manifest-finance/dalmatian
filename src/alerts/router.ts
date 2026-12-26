@@ -9,9 +9,12 @@
 //    (it is our engine's bug) and is not retried: it will never validate.
 // 2. Dedupe on (team, monitor, tx, log_index): a second event for the same
 //    alert is dropped; a retry of the claiming event resumes.
-// 3. Record history before any delivery, so `status` and `alerts` show the
-//    alert even if every channel fails.
-// 4. Look the monitor's channels up for the team now, not from bundled config.
+// 3. Look the monitor's channels up for the team now, not from bundled config.
+//    An alert for a deleted team is dropped here: its history is gone, and
+//    nothing would delete a row written after that.
+// 4. Record history before any delivery, so `status` and `alerts` show the
+//    alert even if every channel fails, or if the lookup did (the record then
+//    fails and is retried).
 // 5. Deliver to every channel concurrently in per-destination lanes. A failed
 //    delivery becomes a retry job for that channel alone; the record fails
 //    only if a step before delivery fails or a job cannot be queued. A
@@ -131,8 +134,19 @@ export function createRouter(deps: RouterDeps) {
       deps.metric("DuplicateAlert", { stage: "dedupe" }, 1, fields);
       return [];
     }
+    let channels: DeliveryChannel[] | null = null;
+    let failure: unknown;
+    try {
+      channels = await deps.channels.monitorChannels(e.team_id, e.monitor);
+      if (channels === null && (await deps.channels.teamDeleted(e.team_id))) {
+        log.info("team deleted; alert dropped", fields);
+        return [];
+      }
+    } catch (err) {
+      failure = err ?? new Error("channel lookup failed");
+    }
     await deps.history.record(e.team_id, toHistoryAlert(e));
-    const channels = await deps.channels.monitorChannels(e.team_id, e.monitor);
+    if (failure !== undefined) throw failure;
     if (channels === null) {
       // Deleted between the engine matching and now: recorded, nowhere to deliver.
       log.info("monitor no longer exists; alert recorded, not delivered", fields);

@@ -227,14 +227,19 @@ describe("compiler Lambda", () => {
         logger: recordingLogger().logger,
       });
       await h(event(trigger("acme", 1)));
-      assert.equal(await statuses.get("acme", NET), null);
+      const acme = await statuses.get("acme", NET);
+      assert.deepEqual([acme?.version, acme?.revision, acme?.errors], ["v1", 1, []]);
+      assert.ok(
+        acme?.compiledAt && !Number.isNaN(Date.parse(acme.compiledAt)),
+        "a clean compile is recorded with its time",
+      );
 
       teams = [...teams, rules("globex", 4, [sweeps("Sweeps2", "function sweep(address a, address b)")])];
       assert.deepEqual(await h(event(trigger("globex", 4))), { batchItemFailures: [] });
       assert.equal(readCurrentVersion(dir), "v2");
       assert.ok(readFileSync(join(dir, "v2/monitors/acme_sweeps.json"), "utf8").includes('"token"'));
       assert.throws(() => readFileSync(join(dir, "v2/monitors/globex_sweeps2.json")), /ENOENT/);
-      assert.equal(await statuses.get("acme", NET), null);
+      assert.deepEqual((await statuses.get("acme", NET))?.errors, []);
       const globex = await statuses.get("globex", NET);
       assert.deepEqual(
         [globex?.version, globex?.revision, globex?.errors.map((e) => e.monitor)],
@@ -243,11 +248,136 @@ describe("compiler Lambda", () => {
       assert.match(globex!.errors[0].reason, /already live with different parameter names/);
       assert.doesNotMatch(globex!.errors[0].reason, /acme|token/);
 
-      // Fixed: the team's record is removed on the next compile.
+      // Fixed: the team's record is clean on the next compile.
       teams = [teams[0], rules("globex", 5, [sweeps("Sweeps2", "function sweep(address token, address to)")])];
       await h(event(trigger("globex", 5)));
-      assert.equal(await statuses.get("globex", NET), null);
+      const fixed = await statuses.get("globex", NET);
+      assert.deepEqual([fixed?.version, fixed?.revision, fixed?.errors], ["v3", 5, []]);
       assert.ok(readFileSync(join(dir, "v3/monitors/globex_sweeps2.json"), "utf8").includes('"token"'));
+    });
+
+    describe("records carried forward", () => {
+      const T0 = Date.parse("2026-12-21T10:00:00Z");
+      const at = (ms: number) => new Date(ms).toISOString();
+      const handler = (teams: () => TeamRules[], clock: () => number) => {
+        const statuses = new MemoryCompileStatusStore();
+        return {
+          statuses,
+          h: createCompilerHandler({
+            source: { teamRules: async () => structuredClone(teams()) },
+            snapshotDir: dir,
+            engineStatus: new MemoryEngineStatusStore(),
+            rejections: new MemoryRejectionStore(),
+            network: NET,
+            statuses,
+            logger: recordingLogger().logger,
+            now: clock,
+          }),
+        };
+      };
+      const record = async (statuses: MemoryCompileStatusStore, team: string) => {
+        const r = await statuses.get(team, NET);
+        return [r?.version, r?.revision, r?.compiledAt];
+      };
+
+      it("keeps an unchanged team's version and compiled_at when another team applies", async () => {
+        let clock = T0;
+        let teams = [rules("acme", 1, [monitor({ name: "a" })]), rules("globex", 3, [monitor({ name: "g" })])];
+        const { h, statuses } = handler(
+          () => teams,
+          () => clock,
+        );
+        await h(event(trigger("acme", 1)));
+        assert.deepEqual(await record(statuses, "globex"), ["v1", 3, at(T0)]);
+
+        clock = T0 + 60_000;
+        teams = [rules("acme", 2, [monitor({ name: "a" }), monitor({ name: "a2" })]), teams[1]];
+        await h(event(trigger("acme", 2)));
+        assert.equal(readCurrentVersion(dir), "v2");
+        assert.deepEqual(await record(statuses, "acme"), ["v2", 2, at(clock)], "the team that applied: new version");
+        assert.deepEqual(await record(statuses, "globex"), ["v1", 3, at(T0)], "the unchanged team keeps its own");
+
+        // A third apply by acme: globex still keeps the version its revision first compiled clean in.
+        clock = T0 + 120_000;
+        teams = [rules("acme", 3, [monitor({ name: "a" })]), teams[1]];
+        await h(event(trigger("acme", 3)));
+        assert.deepEqual(await record(statuses, "acme"), ["v3", 3, at(clock)]);
+        assert.deepEqual(await record(statuses, "globex"), ["v1", 3, at(T0)]);
+      });
+
+      it("writes the new version for the same revision when the compile result changed", async () => {
+        const CLAIM_BY = T0 + 30_000;
+        let clock = T0;
+        let claimBy: number | undefined = CLAIM_BY;
+        const teams = () => [
+          toTeamRules({
+            slug: "a-1",
+            revision: 1,
+            monitors: JSON.stringify([monitor({ name: "m" })]),
+            claim_by: claimBy,
+          }),
+        ];
+        const { h, statuses } = handler(teams, () => clock);
+        await h(event(trigger("a-1", 1)));
+        assert.deepEqual(await record(statuses, "a-1"), ["v1", 1, at(T0)]);
+
+        // Same revision, now stopped: a new error, so the new version and time.
+        clock = CLAIM_BY;
+        assert.deepEqual(await h({}), { published: true, version: "v2" });
+        assert.deepEqual(await record(statuses, "a-1"), ["v2", 1, at(clock)]);
+        assert.deepEqual((await statuses.get("a-1", NET))?.errors, [{ monitor: null, reason: UNCLAIMED_STOPPED }]);
+
+        // Claimed again at the same revision: clean once more, which differs from the stopped record.
+        clock = CLAIM_BY + 60_000;
+        claimBy = undefined;
+        assert.deepEqual(await h({}), { published: true, version: "v3" });
+        assert.deepEqual(await record(statuses, "a-1"), ["v3", 1, at(clock)]);
+      });
+
+      it("writes the new version over a record from the older format, with no compiled_at", async () => {
+        let clock = T0;
+        let teams = [rules("acme", 1, [monitor({ name: "a" })]), rules("globex", 3, [monitor({ name: "g" })])];
+        const { h, statuses } = handler(
+          () => teams,
+          () => clock,
+        );
+        await h(event(trigger("acme", 1)));
+        // As the compiler wrote records before it recorded compiled_at.
+        await statuses.replace(NET, new Map([["globex", { version: "v1", revision: 3, errors: [] }]]));
+
+        clock = T0 + 60_000;
+        teams = [rules("acme", 2, [monitor({ name: "a2" })]), teams[1]];
+        await h(event(trigger("acme", 2)));
+        assert.deepEqual(await record(statuses, "globex"), ["v2", 3, at(clock)]);
+      });
+
+      it("writes the new version over a record from a later or unreadable version", async () => {
+        let clock = T0;
+        let teams = [
+          rules("acme", 1, [monitor({ name: "a" })]),
+          rules("globex", 3, [monitor({ name: "g" })]),
+          rules("initech", 2, [monitor({ name: "i" })]),
+        ];
+        const { h, statuses } = handler(
+          () => teams,
+          () => clock,
+        );
+        await h(event(trigger("acme", 1)));
+        // Same revision and result, but versions this compile cannot be after or cannot read.
+        await statuses.replace(
+          NET,
+          new Map([
+            ["globex", { version: "v9", revision: 3, errors: [], compiledAt: at(T0 - 60_000) }],
+            ["initech", { version: "latest", revision: 2, errors: [], compiledAt: at(T0 - 60_000) }],
+          ]),
+        );
+
+        clock = T0 + 60_000;
+        teams = [rules("acme", 2, [monitor({ name: "a2" })]), teams[1], teams[2]];
+        await h(event(trigger("acme", 2)));
+        assert.deepEqual(await record(statuses, "globex"), ["v2", 3, at(clock)]);
+        assert.deepEqual(await record(statuses, "initech"), ["v2", 2, at(clock)]);
+      });
     });
 
     it("keeps the published functions when an address goes over the budget, and leaves out the newcomer", async () => {
@@ -272,7 +402,7 @@ describe("compiler Lambda", () => {
       ];
       await h(event(trigger("globex", 2)));
       assert.ok(readFileSync(join(dir, "v2/monitors/acme_calls.json"), "utf8").length > 0);
-      assert.equal(await statuses.get("acme", NET), null);
+      assert.deepEqual((await statuses.get("acme", NET))?.errors, []);
       assert.deepEqual(
         (await statuses.get("globex", NET))?.errors.map((e) => e.monitor),
         ["More"],
@@ -310,7 +440,7 @@ describe("compiler Lambda", () => {
         assert.deepEqual(out.errors, []);
       });
 
-      it("a run over a removed unclaimed team's tombstone records no error and no compile status", async () => {
+      it("a run over a removed unclaimed team's tombstone records no error", async () => {
         const statuses = new MemoryCompileStatusStore();
         const { logger, lines } = recordingLogger();
         // As removeUnclaimedTeam leaves the item, and with claim_by still on it, as an older tombstone could be.
@@ -335,7 +465,7 @@ describe("compiler Lambda", () => {
           now: () => CLAIM_BY + 1,
         });
         assert.deepEqual(await h(event(trigger("e2e", 1))), { batchItemFailures: [] });
-        assert.equal(await statuses.get("a-1", NET), null);
+        assert.deepEqual((await statuses.get("a-1", NET))?.errors, []);
         // Without the folder, whose random name can hold the slug too: /tmp/lookout-compiler-lambda-1zrq4j.
         const logged = (l: (typeof lines)[number]) => JSON.stringify({ ...l.fields, target: undefined });
         assert.deepEqual(
@@ -381,7 +511,7 @@ describe("compiler Lambda", () => {
         team = withClaimBy(undefined);
         assert.deepEqual(await h({}), { published: true, version: "v3" });
         assert.equal(published().length, 1);
-        assert.equal(await statuses.get("a-1", NET), null);
+        assert.deepEqual((await statuses.get("a-1", NET))?.errors, []);
       });
     });
 
@@ -499,7 +629,7 @@ describe("compiler Lambda", () => {
         engineStatus: new MemoryEngineStatusStore(),
         rejections: new MemoryRejectionStore(),
         network: NET,
-        statuses: { replace: async () => Promise.reject(new Error("throttled")) },
+        statuses: { get: async () => null, replace: async () => Promise.reject(new Error("throttled")) },
         logger,
       });
       const e = event(trigger("e2e", 1));

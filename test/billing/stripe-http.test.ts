@@ -92,6 +92,24 @@ describe("stripe http client", () => {
     await assert.rejects(endless.c.listRefunds("pi_1"), StripeError);
   });
 
+  it("lists every subscription of a customer, ended ones included, and never answers from part of the list", async () => {
+    const page = (i: number, more: boolean) => ({
+      status: 200,
+      body: { data: [{ id: `sub_${i}`, status: "unpaid" }], has_more: more },
+    });
+    const { c, seen } = client([page(0, true), page(1, false)]);
+    assert.deepEqual(
+      (await c.listSubscriptions("cus_1")).map((s) => s.id),
+      ["sub_0", "sub_1"],
+    );
+    assert.match(seen[0].url, /\/v1\/subscriptions\?customer=cus_1&status=all&limit=100$/);
+    assert.match(seen[1].url, /starting_after=sub_0/);
+    const endless = client(Array.from({ length: 10 }, (_, i) => page(i, true)));
+    await assert.rejects(endless.c.listSubscriptions("cus_1"), StripeError);
+    await assert.rejects(client([{ status: 200, body: { data: [], has_more: true } }]).c.listSubscriptions("cus_1"));
+    await assert.rejects(client([{ status: 404, body: {} }]).c.listSubscriptions("cus_1"), StripeError);
+  });
+
   it("encodes nested arrays and objects", () => {
     assert.deepEqual(formEncode({ a: [1, { b: "x y" }], c: { d: true }, e: undefined }), [
       "a%5B0%5D=1",

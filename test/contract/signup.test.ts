@@ -293,13 +293,13 @@ describe("POST /v1/signup", () => {
         body: JSON.stringify({ token }),
       });
       assert.equal(claimed.status, 200);
-      assert.equal((await apply(slug, token, list, 1)).status, 200);
+      assert.equal((await apply(slug, USERS.solo.token, list, 1)).status, 200);
     });
 
     it("adds Discord and Slack channels only, and a webhook channel once claimed", async () => {
       const { slug, token } = await open();
-      const add = (name: string, type: string, secret: string) =>
-        call("POST", `/v1/teams/${slug}/channels`, token, { name, type, secret });
+      const add = (name: string, type: string, secret: string, bearer = token) =>
+        call("POST", `/v1/teams/${slug}/channels`, bearer, { name, type, secret });
       const hook = await add("hook", "webhook", "https://hooks.example/t");
       assert.equal(hook.status, 422);
       assertMatchesContract("POST", "/v1/teams/{team}/channels", 422, hook.body);
@@ -315,7 +315,7 @@ describe("POST /v1/signup", () => {
         body: JSON.stringify({ token }),
       });
       assert.equal(claimed.status, 200);
-      assert.equal((await add("hook", "webhook", "https://hooks.example/t")).status, 201);
+      assert.equal((await add("hook", "webhook", "https://hooks.example/t", USERS.solo.token)).status, 201);
     });
 
     it("cannot start an upgrade before claiming", async () => {

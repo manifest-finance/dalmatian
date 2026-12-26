@@ -76,6 +76,11 @@ export interface RejectionState {
    * published but could not write them leaves this behind CURRENT, and the next scheduled run writes them.
    */
   statusVersion: string | null;
+  /**
+   * The format the statuses for `statusVersion` were written in (COMPILE_STATUS_FORMAT, src/compiler/lambda.ts);
+   * absent when written before formats were tracked. A scheduled run rewrites statuses written in an older format.
+   */
+  statusFormat?: number;
   /** Bumped by every write; 0 when nothing was ever written. */
   rev: number;
 }
@@ -96,7 +101,7 @@ export interface RejectionStore {
    */
   put(
     network: string,
-    state: Pick<RejectionState, "rejections" | "statusVersion">,
+    state: Pick<RejectionState, "rejections" | "statusVersion" | "statusFormat">,
     expectedRev: number,
   ): Promise<number>;
 }
