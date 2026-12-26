@@ -221,6 +221,11 @@ Then:
 `checkout_paused = true` stops new checkouts and leaves the billing portal and webhook working. Removing
 `billing_return_url` also breaks the portal, so prefer the first.
 
+Keep billing on for deletions too. The first upgrade a team starts gives it a Stripe customer. From then on, deleting the
+team, or closing the account of its only member, asks Stripe which subscriptions have not ended, even if all ended long
+ago. Without `billing_return_url`, or without an API key that works, it answers `503` and deletes nothing. To stop selling
+plans, set `checkout_paused = true` and keep both. Teams that never started an upgrade are not affected.
+
 ### Stripe mode
 
 `stripe_modes` in `infra/account/terraform.tfvars` and `stripe_mode` in the environment's settings must agree. Keys
@@ -230,7 +235,8 @@ mode its objects were created in and refuses a plan that flips it in place.
 #### Switching an environment to live mode
 
 1. Remove `billing_return_url` and apply the stack. Wait 90 minutes for open checkouts to expire, cancel every
-   subscription in the old mode, and check that the webhook deliveries succeeded.
+   subscription in the old mode, and check that the webhook deliveries succeeded. Until step 4 is done, deleting a team
+   that has a Stripe customer answers `503`.
 2. Remove the environment from `stripe_environments` and apply the account root with the **old** mode's key. Check
    that `tofu state list` shows no Stripe object for it except `module.stripe_mode`. If Stripe refuses to
    deactivate its default portal configuration, take that one object out of state.
